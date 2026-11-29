@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Meet Recorder: GTK app. System python has GTK; faster-whisper runs in its own venv.
+# Started from the app menu, PATH lacks the shell's additions: pactl/parec/ffmpeg (brew), claude.
+export PATH="$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:$PATH"
+cd "$(dirname "$(readlink -f "$0")")" && exec /usr/bin/python3 app.py "$@"

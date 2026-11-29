@@ -1,0 +1,119 @@
+"""Transcribe a meeting folder: me.ogg (mic) + them.ogg (call app) -> transcript.md.
+Usage: transcribe.py DIR [--lang ru|uk|en|auto] [--model large-v3-turbo]
+Runs under the faster-whisper venv. Prints 'PROGRESS <0..1>' lines for the UI."""
+import re
+import unicodedata
+from difflib import SequenceMatcher
+
+ME, THEM = "Я", "Собеседники"
+ECHO_RATIO = 0.6     # text similarity above which a mic segment is the speakers' echo
+ECHO_SLACK_S = 2.0   # time tolerance when matching an echo to the original
+ECHO_MIN_WORDS = 3   # shorter fragments are only dropped on a near-exact text match
+JOIN_GAP_S = 5.0     # same speaker, pause shorter than this -> one paragraph
+HALLUCINATION = re.compile(
+    r"DimaTorzok|Amara\.org|Редактор субтитров|Субтитры (создавал|сделал)")
+# What Whisper "hears" in silence or room noise; dropped only when it is the whole segment.
+STOCK_PHRASES = {"продолжение следует", "спасибо за просмотр", "подписывайтесь на канал",
+                 "дякую за перегляд", "thanks for watching", "thank you for watching",
+                 "subscribe", "suscríbete", "gracias por ver el video"}
+
+
+def norm(text):
+    text = "".join(c for c in text.lower() if not unicodedata.category(c).startswith("P"))
+    return " ".join(text.split())
+
+
+def is_noise(text):
+    return not norm(text) or norm(text) in STOCK_PHRASES or bool(HALLUCINATION.search(text))
+
+
+def is_echo(seg, them):
+    """A mic segment that repeats what the speakers played at the same time."""
+    start, end, text = seg
+    near = [norm(o) for s, e, o in them if s - ECHO_SLACK_S <= end and start <= e + ECHO_SLACK_S]
+    t = norm(text)
+    if any(SequenceMatcher(None, t, o).ratio() >= ECHO_RATIO for o in near):
+        return True
+    # A quiet echo is often heard only in part: most of its words appear in what was played.
+    # Not for 1-2 words: a real "да" in answer to "...да или нет?" would match too.
+    words = t.split()
+    if len(words) < ECHO_MIN_WORDS:
+        return False
+    m = SequenceMatcher(None, words, " ".join(near).split(), autojunk=False)
+    return sum(b.size for b in m.get_matching_blocks()) / len(words) >= ECHO_RATIO
+
+
+def merge(me, them):
+    """(start, end, text) lists per track -> [(start, speaker, text)] in time order,
+    echo removed, consecutive lines of one speaker joined into paragraphs."""
+    tagged = [(s, e, ME, t) for s, e, t in me if not is_echo((s, e, t), them)]
+    tagged += [(s, e, THEM, t) for s, e, t in them]
+    tagged.sort(key=lambda x: x[0])
+    out, last_end = [], 0.0
+    for s, e, who, text in tagged:
+        if out and out[-1][1] == who and s - last_end < JOIN_GAP_S:
+            out[-1] = (out[-1][0], who, out[-1][2] + " " + text)
+            last_end = max(last_end, e)
+        else:
+            out.append((s, who, text))
+            last_end = e
+    return out
+
+
+def hms(sec):
+    s = int(sec)
+    return f"{s // 3600:02}:{s // 60 % 60:02}:{s % 60:02}"
+
+
+def render(lines):
+    return "\n\n".join(f"**[{hms(s)}] {who}:** {text}" for s, who, text in lines) + "\n"
+
+
+def main():
+    import argparse, json, os, subprocess, sys
+    from pathlib import Path
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    p = argparse.ArgumentParser()
+    p.add_argument("dir")
+    p.add_argument("--lang", default="ru")
+    p.add_argument("--model", default="large-v3-turbo")
+    a = p.parse_args()
+    d = Path(a.dir)
+    revisions = {"large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"}
+
+    def load(path):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000",
+                            "-f", "f32le", "-"], capture_output=True)
+        if r.returncode:   # one broken track must not cost the other one
+            print(f"skip {path.name}: {r.stderr.decode(errors='replace').strip()}", file=sys.stderr)
+            return None
+        return np.frombuffer(r.stdout, dtype=np.float32)
+
+    tracks = {name: load(d / f"{name}.ogg") for name in ("me", "them") if (d / f"{name}.ogg").exists()}
+    tracks = {k: v for k, v in tracks.items() if v is not None and v.size}
+    if not tracks:
+        sys.exit("нет пригодных аудиодорожек")
+    total = sum(x.size for x in tracks.values()) / 16000 or 1
+    model = WhisperModel(a.model, device="cpu", compute_type="int8",
+                         cpu_threads=os.cpu_count(), revision=revisions.get(a.model))
+    print("PROGRESS 0", flush=True)
+    done, segs = 0.0, {"me": [], "them": []}
+    for name, audio in tracks.items():
+        it, _ = model.transcribe(audio, language=None if a.lang == "auto" else a.lang,
+                                 vad_filter=True, beam_size=5, condition_on_previous_text=False)
+        for s in it:
+            silent = s.no_speech_prob > 0.6 and s.avg_logprob < -0.7   # noise read as words
+            if not silent and not is_noise(s.text):
+                segs[name].append((s.start, s.end, s.text.strip()))
+            print(f"PROGRESS {min(1, (done + s.end) / total):.3f}", flush=True)
+        done += audio.size / 16000
+
+    (d / "segments.json").write_text(json.dumps(segs, ensure_ascii=False), encoding="utf-8")
+    (d / "transcript.md").write_text(render(merge(segs["me"], segs["them"])), encoding="utf-8")
+    print("PROGRESS 1", flush=True)
+
+
+if __name__ == "__main__":
+    main()

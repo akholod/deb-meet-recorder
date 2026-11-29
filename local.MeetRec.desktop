@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Meet Recorder
+Comment=Запись и транскрипция звонков (Meet, Slack, Zoom)
+Exec=@DIR@/meet-rec
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+StartupNotify=true

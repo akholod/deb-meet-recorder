@@ -1,0 +1,489 @@
+"""Meet Recorder: record calls (mic + call app), transcribe locally, summarize with Claude."""
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GLibUnix", "2.0")
+import json, os, queue, re, shutil, signal, subprocess, sys, threading, time
+from datetime import datetime
+from pathlib import Path
+
+from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
+
+from recorder import Recorder, cleanup, die_with_parent
+from tray import Tray
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("MEETREC_DIR", Path.home() / "Meetings"))
+VENV_PY = Path.home() / ".local/share/faster-whisper/venv/bin/python"
+CONFIG = Path.home() / ".config/meet-rec.json"
+LANGS = ["ru", "uk", "en", "auto"]
+SUMMARY_PROMPT = """Ниже транскрипт созвона. «Я» — владелец записи, «Собеседники» — остальные участники.
+Транскрипт сделан автоматически и может содержать ошибки распознавания — исправляй их по смыслу.
+Напиши на языке встречи в Markdown:
+## Кратко
+2–4 предложения.
+## Обсудили
+Ключевые темы списком.
+## Решения
+## Action items
+- [ ] кто — что — срок (если звучал)
+## Открытые вопросы
+Пустые разделы опускай. Ничего не выдумывай."""
+
+
+def fmt_dur(sec):
+    m = int(sec) // 60
+    return f"{m // 60} ч {m % 60} мин" if m >= 60 else f"{m} мин"
+
+
+class Meeting:
+    def __init__(self, path):
+        self.path = path
+        try:
+            self.meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self.meta = {}
+
+    title = property(lambda s: s.meta.get("title") or "Без названия")
+    transcript = property(lambda s: s.path / "transcript.md")
+    summary = property(lambda s: s.path / "summary.md")
+
+    def save(self):
+        (self.path / "meta.json").write_text(json.dumps(self.meta, ensure_ascii=False, indent=1),
+                                             encoding="utf-8")
+
+    def subtitle(self, job=None):
+        started = datetime.fromisoformat(self.meta["started"]) if "started" in self.meta else None
+        parts = [started.strftime("%d.%m.%Y %H:%M")] if started else []
+        if "duration_s" in self.meta:
+            parts.append(fmt_dur(self.meta["duration_s"]))
+        if job:
+            parts.append(job)
+        elif self.summary.exists():
+            parts.append("✓ саммари")
+        elif self.transcript.exists():
+            parts.append("✓ транскрипт")
+        else:
+            parts.append("нет транскрипта")
+        return " · ".join(parts)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Meet Recorder", default_width=1000, default_height=700)
+        self.cfg = self.load_cfg()
+        self.recorder = self.rec_meeting = None
+        self.rec_started = 0.0
+        self.rows, self.job_text, self.pending = {}, {}, {}
+        self.jobs, self.proc = queue.Queue(), None
+        self.current = None
+        self.tick_id = None
+        self.quit_when_idle = False
+        cleanup()   # streams left in our sink by a crashed run go back to the speakers
+        threading.Thread(target=self.worker, daemon=True).start()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):   # logout, kill, Ctrl+C
+            GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, self.on_signal)
+
+        self.toasts = Adw.ToastOverlay()
+        self.split = Adw.NavigationSplitView(sidebar=self.build_sidebar(), content=self.build_content())
+        self.toasts.set_child(self.split)
+        self.set_content(self.toasts)
+        self.connect("close-request", self.on_close)
+        conn = app.get_dbus_connection()
+        self.tray = Tray(conn, lambda: self.on_record(None), self.show_window, self.quit_request) \
+            if conn and Tray.available(conn) else None
+        self.reload()
+
+    # ---------- UI ----------
+    def build_sidebar(self):
+        self.title_entry = Gtk.Entry(placeholder_text="Название встречи")
+        self.lang = Gtk.DropDown.new_from_strings(LANGS)
+        self.lang.set_selected(LANGS.index(self.cfg.get("lang", "ru")))
+        self.lang.set_tooltip_text("Язык распознавания")
+        self.rec_btn = Gtk.Button(label="● Записать", css_classes=["suggested-action", "pill"])
+        self.rec_btn.connect("clicked", self.on_record)
+        self.rec_status = Gtk.Label(css_classes=["dim-label", "caption"], wrap=True, xalign=0)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=12,
+                      margin_end=12, margin_top=6, margin_bottom=6)
+        row = Gtk.Box(spacing=6)
+        self.title_entry.set_hexpand(True)
+        row.append(self.title_entry)
+        row.append(self.lang)
+        top.append(row)
+        top.append(self.rec_btn)
+        top.append(self.rec_status)
+
+        self.list = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.list.connect("row-selected", self.on_select)
+        scroll = Gtk.ScrolledWindow(vexpand=True, child=self.list)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(top)
+        box.append(scroll)
+
+        tv = Adw.ToolbarView(content=box)
+        tv.add_top_bar(Adw.HeaderBar())
+        return Adw.NavigationPage(title="Записи", child=tv)
+
+    def text_view(self):
+        view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=18,
+                            right_margin=18, top_margin=12, bottom_margin=12, cursor_visible=False)
+        buf = view.get_buffer()
+        buf.create_tag("b", weight=700)
+        buf.create_tag("h", weight=700, scale=1.25, pixels_above_lines=8)
+        return view, Gtk.ScrolledWindow(child=view, vexpand=True)
+
+    @staticmethod
+    def set_md(view, text):
+        """Show Markdown lightly: '# heading' and '**bold**'. Copy still gets the raw text."""
+        buf = view.get_buffer()
+        buf.set_text("")
+        view.raw = text
+        for line in text.splitlines(keepends=True):
+            if line.startswith("#"):
+                buf.insert_with_tags_by_name(buf.get_end_iter(), line.lstrip("# "), "h")
+                continue
+            for i, part in enumerate(re.split(r"\*\*(.+?)\*\*", line)):
+                if i % 2:
+                    buf.insert_with_tags_by_name(buf.get_end_iter(), part, "b")
+                else:
+                    buf.insert(buf.get_end_iter(), part)
+
+    def build_content(self):
+        self.stack = Adw.ViewStack()
+        self.tr_view, tr = self.text_view()
+        self.sum_view, sm = self.text_view()
+        self.stack.add_titled_with_icon(tr, "transcript", "Транскрипт", "document-edit-symbolic")
+        self.stack.add_titled_with_icon(sm, "summary", "Саммари", "view-list-bullet-symbolic")
+
+        header = Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=self.stack,
+                                                             policy=Adw.ViewSwitcherPolicy.WIDE))
+        for icon, tip, cb in (("user-trash-symbolic", "В корзину", self.on_delete),
+                              ("folder-open-symbolic", "Открыть папку", self.on_open),
+                              ("edit-copy-symbolic", "Копировать текст", self.on_copy)):
+            b = Gtk.Button(icon_name=icon, tooltip_text=tip)
+            b.connect("clicked", cb)
+            header.pack_end(b)
+
+        self.tr_btn = Gtk.Button(label="Транскрибировать")
+        self.tr_btn.connect("clicked", lambda *_: self.enqueue("transcribe", self.current))
+        self.sum_btn = Gtk.Button(label="Сделать саммари")
+        self.sum_btn.connect("clicked", lambda *_: self.enqueue("summary", self.current))
+        self.progress = Gtk.ProgressBar(visible=False, hexpand=True, valign=Gtk.Align.CENTER)
+        actions = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_top=6, margin_bottom=6)
+        for w in (self.tr_btn, self.sum_btn, self.progress):
+            actions.append(w)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        body.append(actions)
+        body.append(self.stack)
+        self.empty = Adw.StatusPage(icon_name="audio-input-microphone-symbolic",
+                                    title="Нет выбранной записи",
+                                    description="Начните звонок в Meet, Slack или Zoom и нажмите «Записать».\n"
+                                                "С наушниками транскрипт чище.")
+        self.content_stack = Gtk.Stack()
+        self.content_stack.add_named(self.empty, "empty")
+        self.content_stack.add_named(body, "body")
+
+        tv = Adw.ToolbarView(content=self.content_stack)
+        tv.add_top_bar(header)
+        return Adw.NavigationPage(title="Запись", child=tv)
+
+    # ---------- list ----------
+    def reload(self, select=None):
+        select = select or (self.current.path if self.current else None)
+        self.list.remove_all()
+        self.rows.clear()
+        ROOT.mkdir(parents=True, exist_ok=True)
+        for d in sorted((p for p in ROOT.iterdir() if p.is_dir()), reverse=True):
+            m = Meeting(d)
+            row = Adw.ActionRow(title=GLib.markup_escape_text(m.title), subtitle=m.subtitle(self.job_text.get(d)))
+            row.meeting = m
+            self.rows[d] = row
+            self.list.append(row)
+            if d == select:
+                self.list.select_row(row)
+        if not self.list.get_selected_row():
+            self.show(None)
+
+    def refresh(self, path):
+        if row := self.rows.get(path):
+            row.meeting = Meeting(path)
+            row.set_subtitle(row.meeting.subtitle(self.job_text.get(path)))
+        if self.current and self.current.path == path:
+            self.show(Meeting(path))
+
+    def on_select(self, _lb, row):
+        self.show(row.meeting if row else None)
+        if row:
+            self.split.set_show_content(True)
+
+    def show(self, m):
+        self.current = m
+        if not m:
+            self.content_stack.set_visible_child_name("empty")
+            return
+        self.content_stack.set_visible_child_name("body")
+        recording = self.rec_meeting and self.rec_meeting.path == m.path
+        read = lambda p, alt: p.read_text(encoding="utf-8") if p.exists() else alt
+        self.set_md(self.tr_view, "Идёт запись…" if recording else read(m.transcript, "Транскрипта пока нет."))
+        self.set_md(self.sum_view, read(m.summary, "Саммари пока нет."))
+        job = self.job_text.get(m.path)
+        self.tr_btn.set_sensitive(not recording and not job)
+        self.sum_btn.set_sensitive(not recording and not job and m.transcript.exists())
+        frac = re.search(r"(\d+)%", job or "")
+        self.progress.set_visible(bool(job))
+        self.progress.set_text(job or "")
+        self.progress.set_show_text(True)
+        if frac:
+            self.progress.set_fraction(int(frac.group(1)) / 100)
+        elif job:
+            self.progress.pulse()
+
+    # ---------- recording ----------
+    def on_record(self, _btn):
+        if self.recorder:
+            return self.stop_recording()
+        now = datetime.now()
+        title = self.title_entry.get_text().strip()
+        slug = re.sub(r"[^\w-]+", "-", title).strip("-")[:40]
+        path = ROOT / (now.strftime("%Y-%m-%d_%H%M%S") + (f"_{slug}" if slug else ""))
+        path.mkdir(parents=True)
+        m = Meeting(path)
+        m.meta = {"title": title, "started": now.isoformat(timespec="seconds"), "lang": self.lang_code()}
+        m.save()
+        self.save_cfg()
+        try:
+            rec = Recorder(path)
+            rec.start()   # undoes its own audio setup on failure
+        except Exception as e:  # noqa: BLE001 — show any setup failure to the user
+            shutil.rmtree(path, ignore_errors=True)
+            self.toast(f"Не удалось начать запись: {e}")
+            return
+        self.recorder, self.rec_meeting, self.rec_started = rec, m, time.monotonic()
+        self.rec_btn.set_css_classes(["destructive-action", "pill"])
+        self.title_entry.set_sensitive(False)
+        self.reload(select=path)
+        self.tick()
+        self.tick_id = GLib.timeout_add_seconds(1, self.tick)
+
+    def tick(self):
+        if not self.recorder:
+            return False
+        el = int(time.monotonic() - self.rec_started)
+        self.rec_btn.set_label(f"■ Стоп  {el // 3600:02}:{el // 60 % 60:02}:{el % 60:02}")
+        if self.tray:
+            self.tray.set_state(True, f"■ Остановить запись  {el // 3600:02}:{el // 60 % 60:02}:{el % 60:02}")
+        n, err = self.recorder.routed, self.recorder.error
+        self.rec_status.set_label(f"⚠ {err}" if err else
+                                  f"Звук звонка захвачен ({n} поток.) + микрофон" if n else
+                                  "⚠ Звук звонка не найден — начните звонок; пишется только микрофон")
+        return True
+
+    def stop_recording(self):
+        rec, m = self.recorder, self.rec_meeting
+        self.recorder = self.rec_meeting = None
+        if self.tick_id:
+            GLib.source_remove(self.tick_id)
+            self.tick_id = None
+        if self.tray:
+            self.tray.set_state(False, "● Начать запись")
+        m.meta["duration_s"] = round(time.monotonic() - self.rec_started)
+        rec.stop()
+        m.save()
+        empty = [n for n in ("me", "them") if not (m.path / f"{n}.ogg").exists()
+                 or (m.path / f"{n}.ogg").stat().st_size < 1024]
+        if empty:
+            self.toast("Пустая дорожка: " + ", ".join("микрофон" if n == "me" else "звонок" for n in empty))
+        self.rec_btn.set_label("● Записать")
+        self.rec_btn.set_css_classes(["suggested-action", "pill"])
+        self.rec_status.set_label("")
+        self.title_entry.set_text("")
+        self.title_entry.set_sensitive(True)
+        self.enqueue("transcribe", m)
+        self.enqueue("summary", m)
+
+    # ---------- background jobs ----------
+    # Main thread only: pending counts queued+running jobs per meeting; job_text is the label.
+    def enqueue(self, kind, m):
+        if m:
+            self.pending[m.path] = self.pending.get(m.path, 0) + 1
+            self.job_text.setdefault(m.path, "в очереди")
+            self.refresh(m.path)
+            self.jobs.put((kind, m.path))
+
+    def set_job(self, path, text):
+        if self.pending.get(path):
+            self.job_text[path] = text
+            self.refresh(path)
+
+    def job_done(self, path, err):
+        self.pending[path] -= 1
+        if self.pending[path]:
+            self.job_text[path] = "в очереди"
+        else:
+            del self.pending[path]
+            self.job_text.pop(path, None)
+        self.refresh(path)
+        if err:
+            self.toast(f"{path.name}: {err}")
+        if not self.get_visible() and path not in self.pending:
+            n = Gio.Notification.new("Ошибка обработки" if err else "Запись обработана")
+            n.set_body(err or f"«{Meeting(path).title}»: транскрипт и саммари готовы")
+            self.get_application().send_notification(f"done-{path.name}", n)
+        if self.quit_when_idle and not self.pending:
+            self.get_application().quit()
+
+    def worker(self):
+        while True:
+            kind, path = self.jobs.get()
+            err = None
+            try:
+                if not path.exists():
+                    pass   # deleted while queued
+                elif kind == "transcribe":
+                    self.run_transcribe(path)
+                elif (t := path / "transcript.md").exists() and t.read_text(encoding="utf-8").strip():
+                    self.run_summary(path)
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            GLib.idle_add(self.job_done, path, err)
+
+    def run_transcribe(self, path):
+        lang = Meeting(path).meta.get("lang", "ru")
+        GLib.idle_add(self.set_job, path, "загрузка модели…")
+        # stderr to a file: a chatty model download must not fill a pipe and hang us.
+        with open(path / "transcribe.log", "w") as log:
+            self.proc = subprocess.Popen([str(VENV_PY), str(HERE / "transcribe.py"), str(path), "--lang", lang],
+                                         stdout=subprocess.PIPE, stderr=log, text=True,
+                                         preexec_fn=die_with_parent)
+            for line in self.proc.stdout:
+                if line.startswith("PROGRESS "):
+                    pct = int(float(line.split()[1]) * 100)
+                    GLib.idle_add(self.set_job, path, f"транскрибирую {pct}%")
+            code = self.proc.wait()
+        if code:
+            err = (path / "transcribe.log").read_text(errors="replace").strip()
+            raise RuntimeError("транскрибация упала: " + (err.splitlines()[-1] if err else f"код {code}"))
+
+    def run_summary(self, path):
+        GLib.idle_add(self.set_job, path, "саммари (Claude)…")
+        text = (path / "transcript.md").read_text(encoding="utf-8")
+        self.proc = subprocess.Popen(["claude", "-p", SUMMARY_PROMPT, "--model", "sonnet", "--tools", "",
+                                      "--no-session-persistence", "--disable-slash-commands",
+                                      "--strict-mcp-config"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, cwd=path, preexec_fn=die_with_parent)
+        try:
+            out, err = self.proc.communicate(text, timeout=900)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise RuntimeError("саммари: Claude не ответил за 15 минут")
+        if self.proc.returncode or not out.strip():
+            raise RuntimeError("саммари не получилось: " + (err or out).strip()[-200:])
+        (path / "summary.md").write_text(out.strip() + "\n", encoding="utf-8")
+
+    # ---------- actions ----------
+    def on_open(self, *_):
+        if self.current:
+            Gio.AppInfo.launch_default_for_uri(self.current.path.as_uri(), None)
+
+    def on_copy(self, *_):
+        view = self.tr_view if self.stack.get_visible_child_name() == "transcript" else self.sum_view
+        Gdk.Display.get_default().get_clipboard().set(getattr(view, "raw", ""))
+        self.toast("Скопировано")
+
+    def on_delete(self, *_):
+        m = self.current
+        if not m or (self.rec_meeting and self.rec_meeting.path == m.path) or m.path in self.job_text:
+            return self.toast("Сейчас нельзя: запись или обработка идёт")
+        dlg = Adw.AlertDialog(heading="Удалить запись?", body=f"«{m.title}» будет перемещена в корзину.")
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("delete", "В корзину")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def done(d, res):
+            if d.choose_finish(res) != "delete":
+                return
+            if m.path in self.pending:   # a job may have started while the dialog was open
+                return self.toast("Сейчас нельзя: идёт обработка")
+            try:
+                Gio.File.new_for_path(str(m.path)).trash(None)
+            except GLib.Error as e:
+                return self.toast(f"Не удалось удалить: {e.message}")
+            self.current = None
+            self.reload()
+        dlg.choose(self, None, done)
+
+    def show_window(self):
+        self.quit_when_idle = False
+        self.present()
+
+    def quit_request(self):
+        """Tray «Выход»: finish the recording and its processing, then quit."""
+        if self.recorder:
+            self.stop_recording()
+        if self.pending:
+            self.quit_when_idle = True
+            self.set_visible(False)
+        else:
+            self.get_application().quit()
+
+    def on_close(self, *_):
+        if self.tray:   # keep living in the tray; a recording continues
+            self.set_visible(False)
+            return True
+        if self.recorder:
+            self.stop_recording()
+        if self.pending:
+            # Hide and finish transcription/summary in the background; quit when done.
+            self.quit_when_idle = True
+            self.set_visible(False)
+            return True
+        return False
+
+    def on_signal(self):
+        if self.recorder:
+            self.stop_recording()   # finalize the files; queued jobs die with the app
+        self.get_application().quit()
+        return GLib.SOURCE_REMOVE
+
+    # ---------- misc ----------
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=5))
+
+    def lang_code(self):
+        return LANGS[self.lang.get_selected()]
+
+    def load_cfg(self):
+        try:
+            return json.loads(CONFIG.read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_cfg(self):
+        self.cfg["lang"] = self.lang_code()
+        CONFIG.write_text(json.dumps(self.cfg))
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.MeetRec", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        try:
+            win = self.get_windows()[0] if self.get_windows() else Window(self)
+        except Exception as e:  # noqa: BLE001 — never hang as an invisible process
+            n = Gio.Notification.new("Meet Recorder не запустился")
+            n.set_body(f"{type(e).__name__}: {e}")
+            self.send_notification("startup-error", n)
+            import traceback
+            traceback.print_exc()
+            self.quit()
+            return
+        win.quit_when_idle = False   # reopened while finishing jobs in the background
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

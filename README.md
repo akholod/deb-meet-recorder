@@ -1,0 +1,39 @@
+# Meet Recorder
+
+Ubuntu (GNOME) app that records calls — Google Meet, Slack, Zoom, Telegram, Discord —
+transcribes them locally with faster-whisper and summarizes them with Claude.
+
+- Two tracks: `me.ogg` (default mic) and `them.ogg` (call app audio, routed through a
+  private PipeWire null sink). The transcript labels lines **Я** / **Собеседники**.
+- Tray icon: start/stop, red dot while recording, open window. Closing the window keeps
+  the app (and a recording) running in the tray.
+- Files: `~/Meetings/<date>_<title>/` — audio, `transcript.md`, `summary.md`.
+
+## Requirements
+
+- PipeWire with `pactl`/`parec`, `ffmpeg` with libopus
+- System Python with GTK 4 + libadwaita (`python3-gi`, `gir1.2-adw-1`)
+- faster-whisper venv at `~/.local/share/faster-whisper/venv`
+- `claude` CLI (summary), GNOME AppIndicator extension (tray)
+
+## Install
+
+```sh
+sed "s|@DIR@|$PWD|" local.MeetRec.desktop > ~/.local/share/applications/local.MeetRec.desktop
+```
+
+Run from the app menu, or `./meet-rec`.
+
+## Settings (env)
+
+- `MEETREC_DIR` — where meetings are stored (default `~/Meetings`)
+- `MEETREC_APPS` — comma list matched against the app/process name of audio streams
+  (default `chrome,chromium,firefox,slack,zoom,telegram,discord`)
+
+## Tests
+
+```sh
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe
+```
+
+Tell other participants the call is being recorded.
