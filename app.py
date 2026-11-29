@@ -10,6 +10,7 @@ from pathlib import Path
 
 from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
 
+import autostart
 from recorder import Recorder, cleanup, die_with_parent
 from tray import Tray
 
@@ -123,7 +124,12 @@ class Window(Adw.ApplicationWindow):
         box.append(scroll)
 
         tv = Adw.ToolbarView(content=box)
-        tv.add_top_bar(Adw.HeaderBar())
+        menu = Gio.Menu()
+        menu.append("Запускать при входе в систему (в трее)", "app.autostart")
+        header = Adw.HeaderBar()
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                       tooltip_text="Настройки"))
+        tv.add_top_bar(header)
         return Adw.NavigationPage(title="Записи", child=tv)
 
     def text_view(self):
@@ -467,10 +473,31 @@ class Window(Adw.ApplicationWindow):
 
 
 class App(Adw.Application):
-    def __init__(self):
-        super().__init__(application_id="local.MeetRec", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+    """`meet-rec` opens the window; `meet-rec --hidden` (login autostart) stays in the tray.
+    A second launch is forwarded to the running instance."""
 
-    def do_activate(self):
+    def __init__(self):
+        super().__init__(application_id="local.MeetRec", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        act = Gio.SimpleAction.new_stateful("autostart", None, GLib.Variant("b", autostart.is_enabled()))
+        act.connect("change-state", self.on_autostart)
+        self.add_action(act)
+
+    def on_autostart(self, act, value):
+        try:
+            autostart.set_enabled(value.get_boolean(), HERE / "meet-rec")
+            act.set_state(value)
+        except OSError as e:
+            if self.get_windows():
+                self.get_windows()[0].toast(f"Автозапуск не изменён: {e}")
+
+    def do_command_line(self, cmd):
+        self.show(hidden="--hidden" in cmd.get_arguments()[1:])
+        return 0
+
+    def do_activate(self):   # D-Bus activation, e.g. a click on a notification
+        self.show(hidden=False)
+
+    def show(self, hidden):
         try:
             win = self.get_windows()[0] if self.get_windows() else Window(self)
         except Exception as e:  # noqa: BLE001 — never hang as an invisible process
@@ -480,6 +507,8 @@ class App(Adw.Application):
             import traceback
             traceback.print_exc()
             self.quit()
+            return
+        if hidden and win.tray:   # without a tray, hidden would mean invisible
             return
         win.quit_when_idle = False   # reopened while finishing jobs in the background
         win.present()

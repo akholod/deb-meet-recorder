@@ -22,7 +22,8 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
 sed "s|@DIR@|$PWD|" local.MeetRec.desktop > ~/.local/share/applications/local.MeetRec.desktop
 ```
 
-Run from the app menu, or `./meet-rec`.
+Run from the app menu, or `./meet-rec`. `./meet-rec --hidden` starts in the tray without a window.
+To start at login, tick **Запускать при входе в систему** in the ☰ menu.
 
 ## Settings (env)
 
@@ -33,7 +34,7 @@ Run from the app menu, or `./meet-rec`.
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart
 ```
 
 Tell other participants the call is being recorded.
