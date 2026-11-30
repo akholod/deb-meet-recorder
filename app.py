@@ -14,6 +14,7 @@ import autostart
 from calls import CallsWatcher, mic_users, prompt_for
 from projects import Projects, is_meeting_dir, list_meetings
 from transcribe import engine_for
+import clean
 from templates import Templates, meeting_terms, project_for, title_for
 from terms import merge as merge_terms, parse_terms
 from retention import expired_audio, has_audio, parse_days, unique_meetings
@@ -62,6 +63,7 @@ class Meeting:
     title = property(lambda s: s.meta.get("title") or "Без названия")
     transcript = property(lambda s: s.path / "transcript.md")
     summary = property(lambda s: s.path / "summary.md")
+    clean = property(lambda s: s.path / "transcript.clean.md")   # Claude's corrected copy
 
     def save(self):
         atomic_write(self.path / "meta.json", json.dumps(self.meta, ensure_ascii=False, indent=1))
@@ -103,7 +105,7 @@ class Window(Adw.ApplicationWindow):
             default.mkdir()   # first run; a missing parent = disk not mounted: stays unavailable
         self.recorder = self.rec_meeting = None
         self.rec_started = 0.0
-        self.rows, self.job_text, self.pending = {}, {}, {}
+        self.rows, self.job_text, self.pending, self.job_errors = {}, {}, {}, {}
         self.jobs, self.proc = queue.Queue(), None
         self.current = None
         self.tick_id = None
@@ -242,6 +244,10 @@ class Window(Adw.ApplicationWindow):
         menu.append("Предлагать запись при начале звонка", "app.detect-calls")
         menu.append("Словарь терминов…", "win.terms")
         menu.append("Хранить аудио…", "win.retention")
+        menu.append("Исправлять транскрипт через Claude", "win.clean")
+        act = Gio.SimpleAction.new_stateful("clean", None, GLib.Variant("b", self.clean_on()))
+        act.connect("change-state", self.on_clean_toggle)
+        self.add_action(act)
         ru_menu = Gio.Menu()
         ru_menu.append("GigaAM-v3 — точнее и быстрее", "win.ru-model::gigaam")
         ru_menu.append("Whisper large-v3-turbo — со словарём", "win.ru-model::whisper")
@@ -300,6 +306,7 @@ class Window(Adw.ApplicationWindow):
         self.sum_view, sm = self.text_view()
         self.stack.add_titled_with_icon(tr, "transcript", "Транскрипт", "document-edit-symbolic")
         self.stack.add_titled_with_icon(sm, "summary", "Саммари", "view-list-bullet-symbolic")
+        self.stack.connect("notify::visible-child-name", lambda *_: self.update_variant())
 
         header = Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=self.stack,
                                                              policy=Adw.ViewSwitcherPolicy.WIDE))
@@ -311,12 +318,23 @@ class Window(Adw.ApplicationWindow):
             header.pack_end(b)
 
         self.tr_btn = Gtk.Button(label="Транскрибировать")
-        self.tr_btn.connect("clicked", lambda *_: self.enqueue("transcribe", self.current))
+        self.tr_btn.connect("clicked", lambda *_: self.enqueue_transcribe(self.current))
+        # Which transcript is shown: Claude's corrected copy or the recognizer's original.
+        self.show_raw = False
+        self.variant = Gtk.Box(css_classes=["linked"], visible=False)
+        self.v_clean = Gtk.ToggleButton(label="Исправленный", tooltip_text="Исправлен Claude по контексту и словарю")
+        self.v_raw = Gtk.ToggleButton(label="Исходный", group=self.v_clean,
+                                      tooltip_text="Как распознала модель")
+        self.v_clean.connect("toggled", self.on_variant)
+        for b in (self.v_clean, self.v_raw):
+            self.variant.append(b)
+        self.clean_btn = Gtk.Button(label="Исправить", tooltip_text="Исправить транскрипт через Claude")
+        self.clean_btn.connect("clicked", lambda *_: self.enqueue("clean", self.current))
         self.sum_btn = Gtk.Button(label="Сделать саммари")
         self.sum_btn.connect("clicked", lambda *_: self.enqueue("summary", self.current))
         self.progress = Gtk.ProgressBar(visible=False, hexpand=True, valign=Gtk.Align.CENTER)
         actions = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_top=6, margin_bottom=6)
-        for w in (self.tr_btn, self.sum_btn, self.progress):
+        for w in (self.tr_btn, self.clean_btn, self.sum_btn, self.variant, self.progress):
             actions.append(w)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -746,6 +764,7 @@ class Window(Adw.ApplicationWindow):
             self.show(Meeting(path))
 
     def on_select(self, _lb, row):
+        self.show_raw = False   # each meeting opens on its corrected copy
         self.show(row.meeting if row else None)
         if row:
             self.split.set_show_content(True)
@@ -758,13 +777,18 @@ class Window(Adw.ApplicationWindow):
         self.content_stack.set_visible_child_name("body")
         recording = self.rec_meeting and self.rec_meeting.path == m.path
         read = lambda p, alt: p.read_text(encoding="utf-8") if p.exists() else alt
-        self.set_md(self.tr_view, "Идёт запись…" if recording else read(m.transcript, "Транскрипта пока нет."))
+        self.has_clean = has_clean = not recording and m.clean.exists()
+        self.update_variant()
+        (self.v_raw if self.show_raw else self.v_clean).set_active(True)
+        shown = m.clean if has_clean and not self.show_raw else m.transcript
+        self.set_md(self.tr_view, "Идёт запись…" if recording else read(shown, "Транскрипта пока нет."))
         self.set_md(self.sum_view, read(m.summary, "Саммари пока нет."))
         job = self.job_text.get(m.path)
         # After a (partial) audio cleanup a re-transcription would overwrite the full transcript.
         self.tr_btn.set_sensitive(not recording and not job and has_audio(m.path)
                                   and not m.meta.get("audio_deleted"))
         self.sum_btn.set_sensitive(not recording and not job and m.transcript.exists())
+        self.clean_btn.set_sensitive(not recording and not job and m.transcript.exists())
         frac = re.search(r"(\d+)%", job or "")
         self.progress.set_visible(bool(job))
         self.progress.set_text(job or "")
@@ -859,19 +883,28 @@ class Window(Adw.ApplicationWindow):
         self._applied_tpl = None   # the next meeting starts fresh
         self.title_entry.set_sensitive(True)
         self.tpl_btn.set_sensitive(True)
-        self.enqueue("transcribe", m)
-        self.enqueue("summary", m)
+        chain = self.enqueue_transcribe(m)
+        self.enqueue("summary", m, chain)
 
     # ---------- background jobs ----------
-    # Main thread only: pending counts queued+running jobs per meeting; job_text is the label.
-    def enqueue(self, kind, m):
+    # Main thread only: pending counts queued+running jobs per meeting; job_text is the label;
+    # job_errors collects a meeting's errors for the notification sent when its jobs are done.
+    def enqueue(self, kind, m, chain=None):
+        """chain: jobs queued together; after a failed one the rest of its chain is skipped."""
         if m and kind == "transcribe":
             self.write_terms(m)
         if m:
             self.pending[m.path] = self.pending.get(m.path, 0) + 1
             self.job_text.setdefault(m.path, "в очереди")
             self.refresh(m.path)
-            self.jobs.put((kind, m.path))
+            self.jobs.put((kind, m.path, chain))
+
+    def enqueue_transcribe(self, m):
+        """Transcribe, then the correction pass if it is on when its turn comes."""
+        chain = object()
+        self.enqueue("transcribe", m, chain)
+        self.enqueue("clean", m, chain)
+        return chain
 
     def set_job(self, path, text):
         if self.pending.get(path):
@@ -879,6 +912,8 @@ class Window(Adw.ApplicationWindow):
             self.refresh(path)
 
     def job_done(self, path, err):
+        if err:
+            self.job_errors.setdefault(path, []).append(err)
         self.pending[path] -= 1
         if self.pending[path]:
             self.job_text[path] = "в очереди"
@@ -888,27 +923,61 @@ class Window(Adw.ApplicationWindow):
         self.refresh(path)
         if err:
             self.toast(f"{path.name}: {err}")
-        if not self.get_visible() and path not in self.pending:
-            n = Gio.Notification.new("Ошибка обработки" if err else "Запись обработана")
-            n.set_body(err or f"«{Meeting(path).title}»: транскрипт и саммари готовы")
-            self.get_application().send_notification(f"done-{path.name}", n)
+        if path not in self.pending:
+            errors = self.job_errors.pop(path, [])
+            if not self.get_visible():
+                n = Gio.Notification.new("Ошибка обработки" if errors else "Запись обработана")
+                n.set_body("; ".join(errors) or f"«{Meeting(path).title}»: транскрипт и саммари готовы")
+                self.get_application().send_notification(f"done-{path.name}", n)
         if self.quit_when_idle and not self.pending and not self.recorder:
             self.get_application().quit()
 
     def worker(self):
+        failed = set()   # chains with a failed job (worker thread only)
         while True:
-            kind, path = self.jobs.get()
+            kind, path, chain = self.jobs.get()
             err = None
             try:
-                if not path.exists():
-                    pass   # deleted while queued
+                if not path.exists() or chain in failed:
+                    pass   # deleted while queued; or e.g. clean and summary of a failed transcription
+                elif kind == "clean" and chain and not self.clean_on():
+                    pass   # automatic pass, turned off meanwhile; the button runs it anyway
                 elif kind == "transcribe":
                     self.run_transcribe(path)
-                elif (t := path / "transcript.md").exists() and t.read_text(encoding="utf-8").strip():
+                elif not ((t := path / "transcript.md").exists() and t.read_text(encoding="utf-8").strip()):
+                    pass   # nothing recognized: nothing to correct or summarize
+                elif kind == "clean":
+                    self.run_clean(path)
+                else:
                     self.run_summary(path)
             except Exception as e:  # noqa: BLE001
                 err = str(e)
+                if chain:
+                    failed.add(chain)
             GLib.idle_add(self.job_done, path, err)
+
+    def clean_on(self):
+        return self.cfg.get("clean_transcript", True) is not False
+
+    def on_clean_toggle(self, act, value):
+        old = self.clean_on()
+        self.cfg["clean_transcript"] = value.get_boolean()
+        try:
+            self.save_cfg()
+        except OSError as e:
+            self.cfg["clean_transcript"] = old
+            return self.toast(f"Настройка не сохранена: {e}")
+        act.set_state(value)
+
+    def update_variant(self):   # the switch is about the transcript, not the summary tab
+        self.variant.set_visible(getattr(self, "has_clean", False)
+                                 and self.stack.get_visible_child_name() == "transcript")
+
+    def on_variant(self, btn):
+        raw = not btn.get_active()
+        if raw != self.show_raw:
+            self.show_raw = raw
+            self.show(self.current)
 
     def ru_model(self):
         return "whisper" if self.cfg.get("ru_model") == "whisper" else "gigaam"
@@ -928,6 +997,9 @@ class Window(Adw.ApplicationWindow):
     def run_transcribe(self, path):
         lang = Meeting(path).meta.get("lang", "ru")
         engine = engine_for(lang, self.ru_model())
+        if engine == "gigaam" and not self.clean_on() and Meeting(path).meta.get("terms"):
+            GLib.idle_add(self.warn, f"{Meeting(path).title}: словарь не применён — GigaAM не принимает "
+                                     "подсказок, а исправление через Claude выключено")
         GLib.idle_add(self.set_job, path, "загрузка модели…")
         # stderr to a file: a chatty model download must not fill a pipe and hang us.
         with open(path / "transcribe.log", "w") as log:
@@ -945,11 +1017,10 @@ class Window(Adw.ApplicationWindow):
         if code:
             err = (path / "transcribe.log").read_text(errors="replace").strip()
             raise RuntimeError("транскрибация упала: " + (err.splitlines()[-1] if err else f"код {code}"))
+        Meeting(path).clean.unlink(missing_ok=True)   # corrected the previous transcript, not this one
 
-    def run_summary(self, path):
-        GLib.idle_add(self.set_job, path, "саммари (Claude)…")
-        text = (path / "transcript.md").read_text(encoding="utf-8")
-        self.proc = subprocess.Popen(["claude", "-p", SUMMARY_PROMPT, "--model", "sonnet", "--tools", "",
+    def run_claude(self, path, prompt, text, what):
+        self.proc = subprocess.Popen(["claude", "-p", prompt, "--model", "sonnet", "--tools", "",
                                       "--no-session-persistence", "--disable-slash-commands",
                                       "--strict-mcp-config"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, cwd=path, preexec_fn=die_with_parent)
@@ -957,9 +1028,38 @@ class Window(Adw.ApplicationWindow):
             out, err = self.proc.communicate(text, timeout=900)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-            raise RuntimeError("саммари: Claude не ответил за 15 минут")
+            raise RuntimeError(f"{what}: Claude не ответил за 15 минут")
         if self.proc.returncode or not out.strip():
-            raise RuntimeError("саммари не получилось: " + (err or out).strip()[-200:])
+            raise RuntimeError(f"{what} не получилось: " + (err or out).strip()[-200:])
+        return out
+
+    def run_clean(self, path):
+        GLib.idle_add(self.set_job, path, "исправление (Claude)…")
+        m = Meeting(path)
+        raw = m.meta.get("terms")
+        terms = [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
+        out, kept = [], 0
+        try:
+            parts = list(clean.batches(clean.parse(m.transcript.read_text(encoding="utf-8"))))
+            for i, lines in enumerate(parts):
+                if len(parts) > 1:
+                    GLib.idle_add(self.set_job, path, f"исправление (Claude) {i * 100 // len(parts)}%")
+                prompt, text = clean.request(lines, terms)
+                fixed, k = clean.apply(lines, self.run_claude(path, prompt, text, "исправление"))
+                out.append(fixed)
+                kept += k
+        except ValueError as e:
+            raise RuntimeError(f"исправление не сохранено: {e}")
+        atomic_write(m.clean, "\n".join(out))
+        if kept:
+            GLib.idle_add(self.warn, f"{m.title}: Claude переписал {kept} реплик сильнее, чем "
+                                     "исправление, — там оставлен исходный текст")
+
+    def run_summary(self, path):
+        GLib.idle_add(self.set_job, path, "саммари (Claude)…")
+        m = Meeting(path)
+        text = (m.clean if m.clean.exists() else m.transcript).read_text(encoding="utf-8")
+        out = self.run_claude(path, SUMMARY_PROMPT, text, "саммари")
         (path / "summary.md").write_text(out.strip() + "\n", encoding="utf-8")
 
     # ---------- actions ----------

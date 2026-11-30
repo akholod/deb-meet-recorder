@@ -277,13 +277,7 @@ def main():
 
     if a.engine == "gigaam":
         transcribe = gigaam_transcriber(load_gigaam().transcribe)
-        max_len = GIGAAM_MAX_S
-        try:
-            if meta_terms(d):
-                print("WARN Словарь терминов не применён: GigaAM не принимает подсказок "
-                      "(словарь работает с Whisper)", flush=True)
-        except Exception:  # noqa: BLE001 — the warning is optional
-            pass
+        max_len = GIGAAM_MAX_S   # no hotwords: the dictionary goes to the Claude correction pass
         # Only empty text: is_noise's stock phrases are Whisper hallucinations, and on a GigaAM
         # segment (a whole group, up to 24 s) a match would drop real speech with it.
         keep = lambda s: bool(norm(s.text))
