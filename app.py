@@ -93,7 +93,10 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Meet Recorder", default_width=1000, default_height=700)
         self.cfg = self.load_cfg()
-        if self.cfg_unreadable:   # keep deletion off even after the next save rewrites the config
+        # Copy an unreadable config before anything can save over it; keep deletion off even
+        # after the next save rewrites the config.
+        self.cfg_copy = self.keep_unreadable_cfg() if self.cfg_unreadable else None
+        if self.cfg_unreadable:
             self.cfg["audio_days"] = 0
         self.projects = Projects(ROOT, self.cfg)
         self.templates = Templates(self.cfg.get("templates"), LANGS)
@@ -132,7 +135,8 @@ class Window(Adw.ApplicationWindow):
         # monotonic clock behind timeout_add_seconds stops while the laptop sleeps.
         self.cleanup_day = None
         if self.cfg_unreadable:
-            GLib.idle_add(self.warn, f"Настройки {CONFIG} не прочитались — автоудаление аудио выключено")
+            GLib.idle_add(self.warn, f"Настройки {CONFIG} не прочитались — автоудаление аудио выключено"
+                                     + (f"; прежний файл сохранён как {self.cfg_copy}" if self.cfg_copy else ""))
         GLib.idle_add(self.daily_cleanup)
         GLib.timeout_add_seconds(3600, self.daily_cleanup)
 
@@ -250,7 +254,7 @@ class Window(Adw.ApplicationWindow):
         self.add_action(act)
         ru_menu = Gio.Menu()
         ru_menu.append("GigaAM-v3 — точнее и быстрее", "win.ru-model::gigaam")
-        ru_menu.append("Whisper large-v3-turbo — со словарём", "win.ru-model::whisper")
+        ru_menu.append("Whisper large-v3-turbo — словарь как подсказка", "win.ru-model::whisper")
         menu.append_submenu("Модель для русского", ru_menu)
         act = Gio.SimpleAction.new_stateful("ru-model", GLib.VariantType.new("s"),
                                             GLib.Variant("s", self.ru_model()))
@@ -712,10 +716,11 @@ class Window(Adw.ApplicationWindow):
         scroll = Gtk.ScrolledWindow(child=view, min_content_height=220, min_content_width=360,
                                     css_classes=["card"])
         heading = f"Словарь шаблона «{template['name']}»" if template else "Общий словарь терминов"
-        body = ("Имена, продукты, жаргон — чтобы Whisper писал их правильно. По одному на строку "
+        body = ("Имена, продукты, жаргон — чтобы они были написаны правильно. По одному на строку "
                 "или через запятую. " + ("Добавляется к общему словарю. " if template else
                                          "Действует на все записи. ") +
-                "Лимит Whisper ~223 токена: это примерно 20–40 русских терминов, лишнее обрежется.")
+                "Применяется при исправлении через Claude и подсказкой Whisper (у Whisper лимит "
+                "~223 токена, примерно 20–40 русских терминов); GigaAM подсказок не принимает.")
         dlg = Adw.AlertDialog(heading=heading, body=body, extra_child=scroll)
         dlg.add_response("cancel", "Отмена")
         dlg.add_response("ok", "Сохранить")
@@ -835,6 +840,7 @@ class Window(Adw.ApplicationWindow):
                 shutil.rmtree(path, ignore_errors=True)
             return self.record_error(f"Не удалось начать запись: {e}")
         self.recorder, self.rec_meeting, self.rec_started = rec, m, time.monotonic()
+        self.rec_err = [None, 0, False]   # tick: current error, since (s), notified
         self.quit_when_idle = False   # a new recording outweighs an earlier «Выход»
         self.rec_btn.set_sensitive(True)   # Stop must work even if the folder looked unavailable before
         self.rec_btn.set_css_classes(["destructive-action", "pill"])
@@ -853,6 +859,15 @@ class Window(Adw.ApplicationWindow):
         if self.tray:
             self.tray.set_state(True, f"■ Остановить запись  {el // 3600:02}:{el // 60 % 60:02}:{el % 60:02}")
         n, err = self.recorder.routed, self.recorder.error
+        # From the tray the window's warning is not seen: notify once an error has lasted 3 s
+        # (a BT profile switch drops the mic for about a second).
+        if err != self.rec_err[0]:
+            self.rec_err = [err, el, False]
+        elif err and not self.rec_err[2] and el - self.rec_err[1] >= 3 and not self.get_visible():
+            self.rec_err[2] = True
+            note = Gio.Notification.new("Проблема с записью")
+            note.set_body(err)
+            self.get_application().send_notification("record-problem", note)
         self.rec_status.set_label(f"⚠ {err}" if err else
                                   f"Звук звонка захвачен ({n} поток.) + микрофон" if n else
                                   "⚠ Звук звонка не найден — начните звонок; пишется только микрофон")
@@ -891,8 +906,8 @@ class Window(Adw.ApplicationWindow):
     # job_errors collects a meeting's errors for the notification sent when its jobs are done.
     def enqueue(self, kind, m, chain=None):
         """chain: jobs queued together; after a failed one the rest of its chain is skipped."""
-        if m and kind == "transcribe":
-            self.write_terms(m)
+        if m and (kind == "transcribe" or kind == "clean" and chain is None):   # the dictionary as it is
+            self.write_terms(m)                                                   # now; once per chain
         if m:
             self.pending[m.path] = self.pending.get(m.path, 0) + 1
             self.job_text.setdefault(m.path, "в очереди")
@@ -952,7 +967,7 @@ class Window(Adw.ApplicationWindow):
                     self.run_summary(path)
             except Exception as e:  # noqa: BLE001
                 err = str(e)
-                if chain:
+                if chain and kind == "transcribe":   # the correction is optional: the summary still runs
                     failed.add(chain)
             GLib.idle_add(self.job_done, path, err)
 
@@ -1020,9 +1035,11 @@ class Window(Adw.ApplicationWindow):
         Meeting(path).clean.unlink(missing_ok=True)   # corrected the previous transcript, not this one
 
     def run_claude(self, path, prompt, text, what):
+        # --setting-sources "": no user/project settings, so no hooks, plugins or CLAUDE.md of the
+        # user's own setup — a hook reacting to a word said in the call would break the answer format.
         self.proc = subprocess.Popen(["claude", "-p", prompt, "--model", "sonnet", "--tools", "",
                                       "--no-session-persistence", "--disable-slash-commands",
-                                      "--strict-mcp-config"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      "--strict-mcp-config", "--setting-sources", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, cwd=path, preexec_fn=die_with_parent)
         try:
             out, err = self.proc.communicate(text, timeout=900)
@@ -1151,6 +1168,16 @@ class Window(Adw.ApplicationWindow):
         except (OSError, ValueError):
             self.cfg_unreadable = True
             return {}
+
+    def keep_unreadable_cfg(self):
+        """The next save rewrites the config from defaults: keep the unreadable one (projects,
+        templates, dictionary) as meet-rec.json.bad first. Returns the copy's name or None."""
+        bad = CONFIG.with_name(CONFIG.name + ".bad")
+        try:
+            shutil.copy2(CONFIG, bad)
+            return bad.name
+        except OSError:
+            return None
 
     def save_cfg(self):
         self.cfg["lang"] = self.lang_code()

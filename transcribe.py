@@ -11,7 +11,8 @@ from difflib import SequenceMatcher
 ME, THEM = "Я", "Собеседники"
 ECHO_RATIO = 0.6     # text similarity above which a mic segment is the speakers' echo
 ECHO_SLACK_S = 2.0   # time tolerance when matching an echo to the original
-ECHO_MIN_WORDS = 3   # shorter fragments are only dropped on a near-exact text match
+ECHO_MIN_WORDS = 3   # shorter fragments are only dropped on a near-exact text match:
+ECHO_SHORT_RATIO = 0.85   # "окей давай"/"окей давайте" 0.91 is echo; "да"/"два" 0.8, "туда"/"куда" 0.75 replies
 PARA_GAP_S = 1.5     # same speaker: a pause this long or longer starts a new paragraph
 PARA_MAX_S = 60.0    # ...and so does a segment that would make the paragraph span longer than this
 HALLUCINATION = re.compile(
@@ -36,13 +37,13 @@ def is_echo(seg, them):
     start, end, text = seg
     near = [norm(o) for s, e, o in them if s - ECHO_SLACK_S <= end and start <= e + ECHO_SLACK_S]
     t = norm(text)
+    words = t.split()
+    if len(words) < ECHO_MIN_WORDS:
+        return any(SequenceMatcher(None, t, o).ratio() >= ECHO_SHORT_RATIO for o in near)
     if any(SequenceMatcher(None, t, o).ratio() >= ECHO_RATIO for o in near):
         return True
     # A quiet echo is often heard only in part: most of its words appear in what was played.
-    # Not for 1-2 words: a real "да" in answer to "...да или нет?" would match too.
-    words = t.split()
-    if len(words) < ECHO_MIN_WORDS:
-        return False
+    # Not for 1-2 words (above): a real "да" in answer to "...да или нет?" would match too.
     m = SequenceMatcher(None, words, " ".join(near).split(), autojunk=False)
     return sum(b.size for b in m.get_matching_blocks()) / len(words) >= ECHO_RATIO
 
@@ -235,6 +236,17 @@ def meta_terms(d):
     return parse_terms("\n".join(x for x in raw if isinstance(x, str))) if isinstance(raw, list) else []
 
 
+def readable(loaded):
+    """{track: audio or None} -> only the tracks that will be transcribed (read, not empty)."""
+    return {k: v for k, v in loaded.items() if v is not None and v.size}
+
+
+def segments_doc(segs, tracks, engine):
+    """segments.json. "tracks": the audio the transcript was made from — retention deletes only
+    those, so a track that could not be read must not be listed."""
+    return {**segs, "tracks": sorted(tracks), "engine": engine}
+
+
 def dictionary_hotwords(d, model):
     """(hotwords text or None, kept terms) from meta.json, cut to whole terms within Whisper's
     hotwords limit. Prints "WARN ..." for the app when terms were dropped or unreadable;
@@ -274,7 +286,7 @@ def main():
     revisions = {"large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"}
 
     tracks = {name: load_track(d / f"{name}.ogg", name) for name in ("me", "them") if (d / f"{name}.ogg").exists()}
-    tracks = {k: v for k, v in tracks.items() if v is not None and v.size}
+    tracks = readable(tracks)
     if not tracks:
         sys.exit("нет пригодных аудиодорожек")
     total = sum(x.size for x in tracks.values()) / 16000 or 1
@@ -320,10 +332,11 @@ def main():
         tmp = d / (name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, d / name)
-    # "tracks": which audio the transcript was made from; retention deletes only those.
-    atomic("segments.json", json.dumps({**segs, "tracks": sorted(tracks), "engine": a.engine},
-                                        ensure_ascii=False))
+    # Old segments.json goes first: its "tracks" could list audio the new transcript lacks. With
+    # no segments.json retention keeps all audio, so a failure at any step below deletes nothing.
+    (d / "segments.json").unlink(missing_ok=True)
     atomic("transcript.md", render(merge(segs["me"], segs["them"])))
+    atomic("segments.json", json.dumps(segments_doc(segs, tracks, a.engine), ensure_ascii=False))
     print("PROGRESS 1", flush=True)
 
 

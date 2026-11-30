@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from transcribe import (dictionary_hotwords, engine_for, gigaam_transcriber, group_speech, is_noise, load_track,
-                        merge, render, transcribe_track, write_wav)
+                        merge, readable, render, segments_doc, transcribe_track, write_wav)
 
 ME, THEM = "Я", "Собеседники"
 
@@ -40,6 +40,22 @@ class Merge(unittest.TestCase):
         out = merge(me=[(7.5, 10.3, "el fin de semana")],
                     them=[(6.8, 14.1, "especialmente el fin de semana o el verano")])
         self.assertEqual(out, [(6.8, THEM, "especialmente el fin de semana o el verano")])
+
+    def test_keeps_short_reply_with_similar_letters(self):
+        out = merge(me=[(1.2, 2, "Туда.")], them=[(0, 1, "Куда?")])
+        self.assertEqual(out, [(0, THEM, "Куда?"), (1.2, ME, "Туда.")])
+
+    def test_keeps_da_after_dva(self):
+        out = merge(me=[(1.2, 2, "Да.")], them=[(0, 1, "Два?")])
+        self.assertEqual(out, [(0, THEM, "Два?"), (1.2, ME, "Да.")])
+
+    def test_drops_short_near_exact_echo(self):
+        out = merge(me=[(0.5, 1.5, "Окей, давайте.")], them=[(0, 1, "Окей, давай.")])
+        self.assertEqual(out, [(0, THEM, "Окей, давай.")])
+
+    def test_drops_short_exact_echo(self):
+        out = merge(me=[(0.3, 1, "да")], them=[(0, 1, "Да.")])
+        self.assertEqual(out, [(0, THEM, "Да.")])
 
     def test_keeps_short_reply_over_other_speech(self):
         out = merge(me=[(10, 11, "Да.")], them=[(9, 13, "Мы перенесли релиз на пятницу")])
@@ -233,6 +249,36 @@ class WriteWavTest(unittest.TestCase):
             with wave.open(str(path)) as w:
                 pcm = np.frombuffer(w.readframes(4), "<i2").tolist()
         self.assertEqual(pcm, [16383, -16383, 32767, -32767])
+
+
+class SegmentsDocTest(unittest.TestCase):
+    """segments.json "tracks" lets retention delete audio: only transcribed tracks may be listed."""
+
+    def test_unreadable_and_empty_tracks_not_listed(self):
+        import numpy as np
+        tracks = readable({"me": None, "them": np.ones(160, np.float32)})
+        self.assertEqual(segments_doc({"me": [], "them": []}, tracks, "gigaam")["tracks"], ["them"])
+
+    def test_empty_track_not_listed(self):
+        import numpy as np
+        tracks = readable({"me": np.zeros(0, np.float32), "them": np.ones(160, np.float32)})
+        self.assertEqual(sorted(tracks), ["them"])
+
+    def test_document_keeps_segments_and_engine(self):
+        doc = segments_doc({"me": [(0, 1, "да")], "them": []}, {"them": None, "me": None}, "whisper")
+        self.assertEqual(doc, {"me": [(0, 1, "да")], "them": [], "tracks": ["me", "them"], "engine": "whisper"})
+
+
+class ImportBoundaryTest(unittest.TestCase):
+    """app.py runs under the system Python (no numpy, no venv) and imports these modules."""
+
+    def test_ui_side_modules_import_under_system_python(self):
+        import subprocess
+        here = Path(__file__).resolve().parent
+        r = subprocess.run(["/usr/bin/python3", "-I", "-c",
+                            f"import sys; sys.path.insert(0, {str(here)!r}); import transcribe, clean"],
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
 
 
 class Render(unittest.TestCase):

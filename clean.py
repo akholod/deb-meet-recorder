@@ -7,6 +7,7 @@ from difflib import SequenceMatcher
 
 LINE = re.compile(r"^(\*\*\[\d\d:\d\d:\d\d\] [^*\n]+:\*\*) (.*)$")
 ANSWER = re.compile(r"^(\d+)\|\s?(.*)$")
+FENCE = re.compile(r"^```\w*$")
 # A corrected line may change this many words (share of the line, capped, + slack) before it
 # counts as rewritten, not corrected: then the original is kept. Changed = words of the original
 # not kept + words that are new, compared ignoring case and punctuation.
@@ -72,15 +73,17 @@ def batches(lines, max_words=BATCH_WORDS):
 def apply(lines, answer):
     """Claude's answer -> (corrected lines joined as transcript.md, lines kept as they were
     because they looked rewritten). ValueError unless it has exactly the numbers 1..N in order,
-    or if a line is broken over several (text between numbered lines)."""
-    got, rows = [], [r.strip() for r in answer.splitlines()]
+    or if unnumbered text follows a numbered line directly: it may be the rest of a line broken
+    in two, and dropping it would lose words silently. Ignored: code fences, a preamble, and a
+    note after the last line that a blank row separates from it."""
+    got, rows = [], [r.strip() for r in answer.splitlines() if not FENCE.match(r.strip())]
     numbered = [i for i, r in enumerate(rows) if ANSWER.match(r)]
     for i, r in enumerate(rows):
         m = ANSWER.match(r)
         if m:
             got.append((int(m.group(1)), m.group(2).strip()))
-        elif r and numbered and numbered[0] < i < numbered[-1]:
-            raise ValueError("Claude разбил реплику на несколько строк")
+        elif r and numbered and numbered[0] < i and (i < numbered[-1] or rows[i - 1]):
+            raise ValueError("в ответе Claude текст вне пронумерованных строк")
     if [n for n, _ in got] != list(range(1, len(lines) + 1)):
         raise ValueError(f"Claude вернул {len(got)} реплик из {len(lines)} или сбил нумерацию")
     out, kept = [], 0

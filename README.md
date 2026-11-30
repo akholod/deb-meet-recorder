@@ -34,8 +34,10 @@ them with Claude.
   lines missing, merged or broken is not saved. The window shows the corrected copy with a
   switch to the original; **Исправить** runs the pass again (also with the setting off). The
   summary is made from the corrected copy. A re-transcription drops the old corrected copy;
-  a failed one skips the correction and summary queued with it. The text goes to Anthropic,
-  as for the summary.
+  a failed one skips the correction and summary queued with it, a failed correction does not
+  stop the summary. **Исправить** writes the current dictionary to the meeting first. The text
+  goes to Anthropic, as for the summary; `claude -p` runs with `--setting-sources ""`, without
+  your own hooks, plugins and CLAUDE.md.
 - Recognition: Russian goes to GigaAM-v3 (`ai-sage/GigaAM-v3`, e2e_rnnt, pinned commit) —
   on a real call it gave better text (punctuation, names, anglicisms) and ran ~3x faster on CPU
   than Whisper large-v3-turbo; uk/en/auto go to Whisper. ☰ → Модель для русского switches

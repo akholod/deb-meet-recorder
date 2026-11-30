@@ -79,16 +79,21 @@ def is_call_app(props):
     return any(app in name for app in APPS)
 
 
+SPEAKER_LOOP = f"source={SINK}.monitor"   # the call played on the output
+MIC_LOOP = f"sink={MIC_SINK}"              # a mic fed into meetrec_mic
+
+
 def our_modules(strict=False):
-    """ids of modules this tool loaded earlier (also after a crash). strict: raise on failure,
-    so a failed listing is not read as "our loopback is gone"."""
-    ids = []
+    """{id: arguments} of modules this tool loaded earlier (also after a crash). strict: raise on
+    failure, so a failed listing is not read as "our loopback is gone". A module is told apart by
+    its arguments, not by id alone: PipeWire reuses the id of a module that ended."""
+    ours = {}
     for line in pactl("list", "short", "modules", check=strict).splitlines():
         parts = line.split("\t")
-        if len(parts) > 2 and (f"sink_name={SINK}" in parts[2] or f"source={SINK}.monitor" in parts[2]
-                               or f"sink={MIC_SINK}" in parts[2]):   # sink_name= covers meetrec_mic too
-            ids.append(parts[0])
-    return ids
+        if len(parts) > 2 and (f"sink_name={SINK}" in parts[2] or SPEAKER_LOOP in parts[2]
+                               or MIC_LOOP in parts[2]):   # sink_name= covers meetrec_mic too
+            ours[parts[0]] = parts[2]
+    return ours
 
 
 def sink_index(name):
@@ -156,11 +161,30 @@ class Recorder:
         self._watcher.start()
 
     def _loopback(self, sink):
-        if self.loop_module:
+        if self.loop_module:   # alive (checked by the caller): the old output must go quiet
             pactl("unload-module", self.loop_module)
+            self.loop_module = None
+        # sink_dont_move: when the output goes away the loopback ends and is re-linked here.
         self.loop_module = pactl("load-module", "module-loopback", f"source={SINK}.monitor",
-                                 f"sink={sink}", "latency_msec=30", check=True)
+                                 f"sink={sink}", "latency_msec=30", "sink_dont_move=true", check=True)
         self.loop_sink = sink
+
+    def _follow_speakers(self):
+        """Play the call on the default output: re-link when it changes (headphones plugged in)
+        or when the loopback died with its sink (BT profile switch). Never to our own null sinks:
+        that would pipe the call into the "Я" track. A failed module listing skips the round:
+        read as "loopback gone" it would add one more loopback every second."""
+        default = pactl("get-default-sink")
+        if not default or default in (SINK, MIC_SINK):
+            return
+        try:
+            alive = SPEAKER_LOOP in our_modules(strict=True).get(self.loop_module, "")
+        except (PactlError, subprocess.TimeoutExpired):
+            return
+        if default != self.loop_sink or not alive:
+            if not alive:   # ended: its id may already be another module's, never unload it
+                self.loop_module = None
+            self._loopback(default)
 
     def _follow_mic(self):
         """Feed meetrec_mic from the mic the call app uses; re-link when it changes or when the
@@ -170,16 +194,23 @@ class Recorder:
             return
         try:
             default = pactl("get-default-source", check=True)
-            name, desc = pick_mic(_json_list("source-outputs", strict=True),
-                                  _json_list("sources", strict=True), default)
-            alive = self.mic_module in our_modules(strict=True) if self.mic_module else False
+            sources = _json_list("sources", strict=True)
+            name, desc = pick_mic(_json_list("source-outputs", strict=True), sources, default)
+            alive = MIC_LOOP in our_modules(strict=True).get(self.mic_module, "")
         except (PactlError, subprocess.TimeoutExpired):
             return
-        if not name or (name == self.mic and alive):
+        if not name:
+            if self.mic_module and not alive:   # the only mic is gone: say so, don't record silence
+                self.mic = self.mic_module = None
+                self.mic_error = "микрофон отключён, другого нет"
             return
-        candidates = [(name, desc)] + ([(default, default)] if default and default != name else [])
-        if self.mic_module:   # unconditionally: unloading an already dead id just fails
-            pactl("unload-module", self.mic_module)
+        if name == self.mic and alive:
+            return
+        fallback = pick_mic([], sources, default)   # the default mic, if it is a usable one
+        candidates = [(name, desc)] + ([fallback] if fallback[0] and fallback[0] != name else [])
+        if self.mic_module:
+            if alive:   # a dead one is only forgotten: its id may already be another module's
+                pactl("unload-module", self.mic_module)
             self.mic_module = None
         for src, label in candidates:   # the call's mic, else the default one
             try:
@@ -217,13 +248,7 @@ class Recorder:
                 self.mic_error = f"микрофон: {e}"
             try:
                 self._route()
-                default = pactl("get-default-sink")
-                # Headphones plugged in, or the loopback died with its sink (BT profile switch).
-                # Never our own null sinks: that would pipe the call into the "Я" track.
-                if default and default not in (SINK, MIC_SINK) and (default != self.loop_sink
-                                                    or self.loop_module not in our_modules()):
-                    self.loop_module = None
-                    self._loopback(default)
+                self._follow_speakers()
                 dead = [p for p in self.procs if p.poll() is not None]
                 self.error = ("запись прервалась — проверьте микрофон/звук" if dead else
                               None if self.mic else self.mic_error or "микрофон не подключён")

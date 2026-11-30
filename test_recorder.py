@@ -67,7 +67,7 @@ MODULES_LINE = ("536870917\tmodule-loopback\tsource=alsa_input.laptop sink=meetr
 class OurModulesTest(unittest.TestCase):
     def test_finds_mic_loopback_mic_sink_and_speaker_loopback_only(self):
         with mock.patch.object(recorder, "pactl", return_value=MODULES_LINE):
-            self.assertEqual(our_modules(), ["536870917", "536870918", "536870919"])
+            self.assertEqual(list(our_modules()), ["536870917", "536870918", "536870919"])
 
 
 class FollowMicTest(unittest.TestCase):
@@ -77,7 +77,9 @@ class FollowMicTest(unittest.TestCase):
         self.rec = Recorder(Path("/nonexistent"))
         self.rec._t0 = 0.0
         self.calls = []
-        self.state = {"outputs": [], "default": LAPTOP["name"], "modules": [], "fail": set(), "load_fails": set()}
+        # modules: {id: arguments}; next_id: like PipeWire, a freed id can be handed out again.
+        self.state = {"outputs": [], "default": LAPTOP["name"], "modules": {}, "fail": set(), "load_fails": set(),
+                      "sources": SOURCES, "sink": "alsa_output.speaker", "next_id": iter(range(1, 10**6))}
 
         def pactl(*args, check=False):
             self.calls.append(args)
@@ -85,25 +87,30 @@ class FollowMicTest(unittest.TestCase):
                 raise PactlError("hiccup")
             if args[0] == "get-default-source":
                 return self.state["default"]
+            if args[0] == "get-default-sink":
+                return self.state["sink"]
+            if args[0] == "unload-module":
+                self.state["modules"].pop(args[1], None)
             if args[0] == "load-module":
                 src = args[2].removeprefix("source=")
                 if src in self.state["load_fails"]:
                     raise PactlError("no such source")
-                self.state["modules"].append("m%d" % len(self.calls))
-                return self.state["modules"][-1]
+                mid = "m%d" % next(self.state["next_id"])
+                self.state["modules"][mid] = " ".join(args[2:])
+                return mid
             return ""
 
         def json_list(kind, strict=False):
             if kind in self.state["fail"]:
                 raise PactlError("hiccup")
-            return self.state["outputs"] if kind == "source-outputs" else SOURCES
+            return self.state["outputs"] if kind == "source-outputs" else self.state["sources"]
 
         def modules(strict=False):   # like the real one: a failure is [] unless strict
             if "modules" in self.state["fail"]:
                 if strict:
                     raise PactlError("hiccup")
                 return []
-            return list(self.state["modules"])
+            return dict(self.state["modules"])
 
         for name, fake in (("pactl", pactl), ("_json_list", json_list), ("our_modules", modules)):
             patcher = mock.patch.object(recorder, name, fake)
@@ -123,6 +130,113 @@ class FollowMicTest(unittest.TestCase):
         self.calls.clear()
         self.rec._follow_mic()
         self.assertEqual(self.loads(), [])
+
+    def test_switch_leaves_only_the_new_loopback(self):
+        self.rec._follow_mic()
+        self.state["outputs"] = [stream(100, 60)]
+        self.rec._follow_mic()
+        self.assertEqual(list(self.state["modules"]), [self.rec.mic_module])
+
+    def test_only_mic_unplugged_without_replacement_is_reported(self):
+        self.rec._follow_mic()
+        self.state["modules"].clear()   # USB mic pulled out: its loopback ended
+        self.state["sources"] = [SPEAKER_MONITOR, OUR_MONITOR]
+        self.state["default"] = SPEAKER_MONITOR["name"]
+        self.rec._follow_mic()
+        self.assertEqual((self.rec.mic, self.rec.mic_module, self.rec.mic_error),
+                         (None, None, "микрофон отключён, другого нет"))
+
+    def test_mic_back_after_unplug_is_linked_again(self):
+        self.rec._follow_mic()
+        self.state["modules"].clear()
+        self.state["sources"] = [SPEAKER_MONITOR]
+        self.rec._follow_mic()
+        self.state["sources"] = SOURCES
+        self.rec._follow_mic()
+        self.assertEqual((self.rec.mic, self.rec.mic_error), (LAPTOP["name"], None))
+
+    def test_unusable_default_while_loopback_alive_keeps_mic(self):
+        self.rec._follow_mic()
+        self.state["default"] = SPEAKER_MONITOR["name"]   # a stale default for a moment
+        self.rec._follow_mic()
+        self.assertEqual((self.rec.mic, self.rec.mic_error), (LAPTOP["name"], None))
+
+    def speaker_loops(self):
+        return [c for c in self.calls if c[0] == "load-module" and c[2] == "source=meetrec.monitor"]
+
+    def test_speakers_first_round_plays_call_on_default_output(self):
+        self.rec._follow_speakers()
+        self.assertEqual((self.rec.loop_sink, list(self.state["modules"])), ("alsa_output.speaker", [self.rec.loop_module]))
+
+    def test_headphones_plugged_in_leave_only_their_loopback(self):
+        self.rec._follow_speakers()
+        self.state["sink"] = "bluez_output.headphones"
+        self.rec._follow_speakers()
+        self.assertEqual((self.rec.loop_sink, list(self.state["modules"])),
+                         ("bluez_output.headphones", [self.rec.loop_module]))
+
+    def test_same_output_alive_loopback_not_touched(self):
+        self.rec._follow_speakers()
+        self.calls.clear()
+        self.rec._follow_speakers()
+        self.assertEqual(self.speaker_loops(), [])
+
+    def test_dead_speaker_loopback_relinked_once_to_same_output(self):
+        self.rec._follow_speakers()
+        self.state["modules"].clear()   # BT profile switch ended the loopback
+        self.calls.clear()
+        self.rec._follow_speakers()
+        self.assertEqual((len(self.speaker_loops()), self.rec.loop_sink), (1, "alsa_output.speaker"))
+
+    def test_failed_module_listing_adds_no_speaker_loopback(self):
+        self.rec._follow_speakers()
+        self.state["fail"] = {"modules"}
+        self.calls.clear()
+        self.rec._follow_speakers()
+        self.assertEqual(self.speaker_loops(), [])
+
+    def test_our_null_sinks_as_default_never_get_the_call(self):
+        self.rec._follow_speakers()
+        for ours in ("meetrec_mic", "meetrec"):
+            self.state["sink"] = ours
+            self.calls.clear()
+            self.rec._follow_speakers()
+            self.assertEqual((self.speaker_loops(), self.rec.loop_sink), ([], "alsa_output.speaker"))
+
+    def test_speaker_id_reused_by_mic_loopback_is_not_taken_for_alive(self):
+        # BT profile switch: both loopbacks end; the mic one is reloaded first and gets the
+        # speakers' old id. The call must still be re-linked, and the mic loopback must survive.
+        self.rec._follow_speakers()
+        speaker_id = self.rec.loop_module
+        self.rec._follow_mic()
+        self.state["modules"].clear()
+        self.state["next_id"] = iter([int(speaker_id[1:])] + list(range(100, 200)))
+        self.rec._follow_mic()
+        self.assertEqual(self.rec.mic_module, speaker_id)
+        self.rec._follow_speakers()
+        self.assertEqual(sorted(self.state["modules"].values()),
+                         sorted(["source=alsa_input.laptop sink=meetrec_mic latency_msec=30 source_dont_move=true "
+                                 "sink_dont_move=true",
+                                 "source=meetrec.monitor sink=alsa_output.speaker latency_msec=30 sink_dont_move=true"]))
+
+    def test_dead_mic_id_reused_by_speakers_is_not_unloaded(self):
+        self.rec._follow_mic()
+        mic_id = self.rec.mic_module
+        self.state["modules"].clear()   # mic loopback ended; its id goes to the speaker loopback
+        self.state["next_id"] = iter([int(mic_id[1:])] + list(range(100, 200)))
+        self.rec._follow_speakers()
+        self.state["outputs"] = [stream(100, 60)]   # now the call picks the headset
+        self.rec._follow_mic()
+        self.assertIn(mic_id, self.state["modules"])   # still the speaker loopback
+        self.assertEqual(self.state["modules"][mic_id],
+                         "source=meetrec.monitor sink=alsa_output.speaker latency_msec=30 sink_dont_move=true")
+
+    def test_monitor_as_default_is_not_a_fallback_mic(self):
+        self.state["outputs"] = [stream(100, 60)]
+        self.state["load_fails"] = {HEADSET["name"]}
+        self.state["default"] = SPEAKER_MONITOR["name"]
+        self.rec._follow_mic()
+        self.assertEqual(self.loads(), [c for c in self.loads() if "source=alsa_input.usb-headset" in c])
 
     def test_call_switches_to_its_mic_and_logs_it(self):
         self.rec._follow_mic()

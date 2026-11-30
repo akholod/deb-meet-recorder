@@ -40,9 +40,34 @@ class ApplyTest(unittest.TestCase):
             "**[00:01:07] Я:** Да.\n\n"
             "**[00:01:10] Собеседники:** Ну ок, тогда перезапусти.\n", 0))
 
-    def test_chatter_around_numbered_lines_ignored(self):
-        text, _ = apply(parse(MD), "Вот исправленный текст:\n1| а б в г д е\n2| Да.\n3| ну ок\n\nГотово.")
+    def test_preamble_before_first_line_ignored(self):
+        text, _ = apply(parse(MD), "Вот исправленный текст:\n\n1| а б в г д е\n2| Да.\n3| ну ок\n")
         self.assertIn("**[00:01:07] Я:** Да.", text)
+
+    def test_text_after_last_line_refused(self):
+        with self.assertRaisesRegex(ValueError, "вне пронумерованных"):
+            apply(parse(MD), "1| а б в г д е\n2| Да.\n3| Ну ок, тогда\nперезапусти.\n")
+
+    def test_single_line_continued_on_next_row_refused(self):
+        lines = [("**[00:00:00] Я:**", "привет давайте обсудим сегодня релиз")]
+        with self.assertRaisesRegex(ValueError, "вне пронумерованных"):
+            apply(lines, "1| Привет, давайте обсудим.\nСегодня релиз.")
+
+    def test_code_fence_around_answer_ignored(self):
+        _, kept = apply(parse(MD), "```\n1| По Grafana видно, что Hetzner лежит.\n2| Да.\n3| Ну ок, тогда перезапусти.\n```\n")
+        self.assertEqual(kept, 0)
+
+    def test_note_after_blank_row_ignored(self):
+        text, _ = apply(parse(MD), "1| По Grafana видно, что Hetzner лежит.\n2| Да.\n3| Ну ок, тогда перезапусти.\n\nГотово.")
+        self.assertIn("**[00:01:10] Собеседники:** Ну ок, тогда перезапусти.", text)
+
+    def test_unnumbered_row_between_lines_refused_even_after_blank(self):
+        with self.assertRaisesRegex(ValueError, "вне пронумерованных"):
+            apply(parse(MD), "1| По Grafana видно,\n\nчто Hetzner лежит.\n2| Да.\n3| Ну ок.\n")
+
+    def test_blank_rows_between_lines_allowed(self):
+        _, kept = apply(parse(MD), "1| По Grafana видно, что Hetzner лежит.\n\n2| Да.\n\n3| Ну ок, тогда перезапусти.\n\n")
+        self.assertEqual(kept, 0)
 
     def test_missing_line_refused(self):
         with self.assertRaisesRegex(ValueError, "2 реплик из 3"):
@@ -87,7 +112,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual((text, kept), (f"**[00:00:00] Собеседники:** {old}\n", 1))
 
     def test_line_broken_over_two_rows_refused(self):
-        with self.assertRaisesRegex(ValueError, "разбил реплику"):
+        with self.assertRaisesRegex(ValueError, "вне пронумерованных"):
             apply(parse(MD), "1| По Grafana видно,\nчто Hetzner лежит.\n2| Да.\n3| Ну ок, тогда перезапусти.\n")
 
     def test_emptied_line_reverted_to_original(self):
