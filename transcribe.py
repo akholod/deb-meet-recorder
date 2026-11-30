@@ -140,8 +140,13 @@ def main():
             print(f"PROGRESS {min(1, (done + s.end) / total):.3f}", flush=True)
         done += audio.size / 16000
 
-    (d / "segments.json").write_text(json.dumps(segs, ensure_ascii=False), encoding="utf-8")
-    (d / "transcript.md").write_text(render(merge(segs["me"], segs["them"])), encoding="utf-8")
+    def atomic(name, text):   # a crash mid-write must not leave a truncated transcript behind
+        tmp = d / (name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, d / name)
+    # "tracks": which audio the transcript was made from; retention deletes only those.
+    atomic("segments.json", json.dumps({**segs, "tracks": sorted(tracks)}, ensure_ascii=False))
+    atomic("transcript.md", render(merge(segs["me"], segs["them"])))
     print("PROGRESS 1", flush=True)
 
 

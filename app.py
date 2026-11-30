@@ -15,6 +15,7 @@ from calls import CallsWatcher, mic_users, prompt_for
 from projects import Projects, is_meeting_dir, list_meetings
 from templates import Templates, meeting_terms, project_for, title_for
 from terms import merge as merge_terms, parse_terms
+from retention import expired_audio, has_audio, parse_days, unique_meetings
 from recorder import Recorder, cleanup, die_with_parent
 from tray import Tray
 
@@ -65,7 +66,10 @@ class Meeting:
         atomic_write(self.path / "meta.json", json.dumps(self.meta, ensure_ascii=False, indent=1))
 
     def subtitle(self, job=None):
-        started = datetime.fromisoformat(self.meta["started"]) if "started" in self.meta else None
+        try:
+            started = datetime.fromisoformat(self.meta["started"])
+        except (KeyError, TypeError, ValueError):   # a hand-edited date must not break the list
+            started = None
         parts = [started.strftime("%d.%m.%Y %H:%M")] if started else []
         if "duration_s" in self.meta:
             parts.append(fmt_dur(self.meta["duration_s"]))
@@ -77,6 +81,8 @@ class Meeting:
             parts.append("✓ транскрипт")
         else:
             parts.append("нет транскрипта")
+        if not has_audio(self.path):
+            parts.append("аудио удалено" if self.meta.get("audio_deleted") else "нет аудио")
         return " · ".join(parts)
 
 
@@ -84,6 +90,8 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Meet Recorder", default_width=1000, default_height=700)
         self.cfg = self.load_cfg()
+        if self.cfg_unreadable:   # keep deletion off even after the next save rewrites the config
+            self.cfg["audio_days"] = 0
         self.projects = Projects(ROOT, self.cfg)
         self.templates = Templates(self.cfg.get("templates"), LANGS)
         self.templates.forget_default(self.projects.moved_from)
@@ -117,6 +125,13 @@ class Window(Adw.ApplicationWindow):
         self.setup_call_detection(app)
         self.fill_projects()
         self.reload()
+        # At start, then once per calendar day while living in the tray. Checked hourly: the
+        # monotonic clock behind timeout_add_seconds stops while the laptop sleeps.
+        self.cleanup_day = None
+        if self.cfg_unreadable:
+            GLib.idle_add(self.warn, f"Настройки {CONFIG} не прочитались — автоудаление аудио выключено")
+        GLib.idle_add(self.daily_cleanup)
+        GLib.timeout_add_seconds(3600, self.daily_cleanup)
 
     # ---------- call detection ----------
     def setup_call_detection(self, app):
@@ -225,6 +240,10 @@ class Window(Adw.ApplicationWindow):
         menu.append("Запускать при входе в систему (в трее)", "app.autostart")
         menu.append("Предлагать запись при начале звонка", "app.detect-calls")
         menu.append("Словарь терминов…", "win.terms")
+        menu.append("Хранить аудио…", "win.retention")
+        act = Gio.SimpleAction.new("retention", None)
+        act.connect("activate", lambda *_: self.edit_retention())
+        self.add_action(act)
         act = Gio.SimpleAction.new("terms", None)
         act.connect("activate", lambda *_: self.edit_terms(None))
         self.add_action(act)
@@ -342,7 +361,8 @@ class Window(Adw.ApplicationWindow):
     def busy_under(self, path):
         """A recording or a queued/running job lives in path (or below it)."""
         busy = list(self.pending) + ([self.rec_meeting.path] if self.rec_meeting else [])
-        return any(p.is_relative_to(path) for p in busy)
+        path = Path(path).resolve()   # a symlinked alias of the same folder is the same folder
+        return any(Path(p).resolve().is_relative_to(path) for p in busy)
 
     def on_project_selected(self, drop, _pspec):
         i = drop.get_selected()
@@ -532,6 +552,100 @@ class Window(Adw.ApplicationWindow):
             self.templates.items.insert(min(pos, len(self.templates.items)), dict(t))
             self.templates_changed("Шаблон возвращён")
 
+    # ---------- audio retention ----------
+    def audio_days(self):
+        return parse_days(self.cfg, self.cfg_unreadable)
+
+    def cleanup_plan(self, days):
+        """Audio files that a cleanup with this period would delete, across all projects."""
+        dirs = unique_meetings(list_meetings(p["path"]) for p in self.projects.items
+                               if Projects.available(p["path"]))
+        return expired_audio(dirs, datetime.now(), days, busy=self.busy_under)
+
+    def daily_cleanup(self):
+        today = datetime.now().date()
+        if today != self.cleanup_day:
+            self.cleanup_day = today
+            try:
+                self.cleanup_audio()
+            except Exception as e:  # noqa: BLE001 — keep the daily timer alive
+                self.warn(f"Очистка аудио не удалась: {e}")
+        return True
+
+    def cleanup_audio(self):
+        """Delete audio of transcribed recordings older than the retention period, in every
+        available project. Text stays. Main thread, so busy state can't change under it."""
+        freed, meetings, errors = 0, set(), []
+        for f in self.cleanup_plan(self.audio_days()):
+            try:
+                size = f.stat().st_size
+                f.unlink()
+            except OSError as e:
+                errors.append(f"{f.parent.name}/{f.name}: {e.strerror}")
+                continue
+            freed += size
+            meetings.add(f.parent)
+        for d in meetings:
+            try:
+                meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+                meta["audio_deleted"] = datetime.now().isoformat(timespec="seconds")
+                atomic_write(d / "meta.json", json.dumps(meta, ensure_ascii=False, indent=1))
+            except (OSError, ValueError, TypeError):
+                pass   # the audio is gone either way; the list shows "нет аудио"
+            self.refresh(d)
+        if meetings:   # warn(): also a notification when the app started hidden at login
+            self.warn(f"Удалено аудио записей старше {self.audio_days()} дн.: {len(meetings)}, "
+                      f"освобождено {freed / 1e6:.0f} МБ")
+        if errors:
+            self.warn("Не удалось удалить: " + "; ".join(errors[:3]))
+        return False
+
+    def edit_retention(self):
+        spin = Gtk.SpinButton.new_with_range(0, 3650, 1)
+        spin.set_value(self.audio_days())
+        dlg = Adw.AlertDialog(heading="Сколько дней хранить аудио",
+                              body="Аудио транскрибированных записей старше этого срока удаляется "
+                                   "насовсем, чтобы освободить место. Транскрипт, саммари и данные записи "
+                                   "остаются. Записи без транскрипта не трогаются. 0 — не удалять.",
+                              extra_child=spin)
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("ok", "Сохранить")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+
+        def done(d, res):
+            if d.choose_finish(res) != "ok":
+                return
+            spin.update()   # take typed text that was not committed yet
+            days = int(spin.get_value())
+            plan = self.cleanup_plan(days) if days else []
+            if not plan:
+                return self.set_audio_days(days)
+            n = len({f.parent for f in plan})
+            mb = sum(f.stat().st_size for f in plan if f.exists()) / 1e6
+            ask = Adw.AlertDialog(heading=f"Удалить аудио старых записей ({n})?",
+                                  body=f"С новым сроком {days} дн. сразу и насовсем удалится аудио записей: {n} "
+                                       f"({mb:.0f} МБ). Транскрипты останутся.")
+            ask.add_response("cancel", "Отмена")
+            ask.add_response("delete", "Удалить аудио")
+            ask.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+            ask.choose(self, None, lambda a, r: a.choose_finish(r) == "delete" and self.set_audio_days(days))
+        dlg.choose(self, None, done)
+
+    def set_audio_days(self, days):
+        old, had = self.cfg.get("audio_days"), "audio_days" in self.cfg
+        self.cfg["audio_days"] = days
+        try:
+            self.save_cfg()
+        except OSError as e:   # not saved -> not applied either
+            if had:
+                self.cfg["audio_days"] = old
+            else:
+                del self.cfg["audio_days"]
+            return self.toast(f"Не сохранено: {e}")
+        self.cfg_unreadable = False   # saved a valid config now
+        self.toast("Аудио не удаляется" if not days else f"Аудио хранится {days} дн.")
+        self.cleanup_audio()
+
     # ---------- dictionary ----------
     def terms_for(self, meta):
         return meeting_terms(meta, self.templates, self.cfg.get("terms") or [])
@@ -638,7 +752,9 @@ class Window(Adw.ApplicationWindow):
         self.set_md(self.tr_view, "Идёт запись…" if recording else read(m.transcript, "Транскрипта пока нет."))
         self.set_md(self.sum_view, read(m.summary, "Саммари пока нет."))
         job = self.job_text.get(m.path)
-        self.tr_btn.set_sensitive(not recording and not job)
+        # After a (partial) audio cleanup a re-transcription would overwrite the full transcript.
+        self.tr_btn.set_sensitive(not recording and not job and has_audio(m.path)
+                                  and not m.meta.get("audio_deleted"))
         self.sum_btn.set_sensitive(not recording and not job and m.transcript.exists())
         frac = re.search(r"(\d+)%", job or "")
         self.progress.set_visible(bool(job))
@@ -893,14 +1009,20 @@ class Window(Adw.ApplicationWindow):
         return LANGS[self.lang.get_selected()]
 
     def load_cfg(self):
+        # A config that exists but can't be read turns audio deletion off for this run (parse_days).
+        self.cfg_unreadable = False
         try:
             cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
             if not isinstance(cfg, dict):
+                self.cfg_unreadable = True
                 return {}
             raw = cfg.get("terms")   # hand-edited: a string or junk must not become letters or crash
             cfg["terms"] = parse_terms("\n".join(x for x in raw if isinstance(x, str))) if isinstance(raw, list) else []
             return cfg
+        except FileNotFoundError:
+            return {}
         except (OSError, ValueError):
+            self.cfg_unreadable = True
             return {}
 
     def save_cfg(self):
