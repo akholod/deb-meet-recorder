@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-11-30T15:04:13Z'
-updated_date: '2026-11-30T15:16:55Z'
+updated_date: '2026-11-30T16:24:00Z'
 labels:
   - transcription
 dependencies: []
@@ -25,6 +25,7 @@ ordinal: 11000
 - [ ] #2 Модель по умолчанию выбрана по результатам теста, причина записана в задаче
 - [ ] #3 Модель можно сменить в настройках, без правки кода
 - [ ] #4 Повторная транскрибация существующей записи работает с новой моделью
+- [ ] #5 Нарезка общая с Whisper: group_speech(max_len=24) и transcribe_track из TASK-14
 <!-- AC:END -->
 
 ## Implementation Plan

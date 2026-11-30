@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from transcribe import dictionary_hotwords, is_noise, load_track, merge, render
+from transcribe import dictionary_hotwords, group_speech, is_noise, load_track, merge, render, transcribe_track
 
 ME, THEM = "Я", "Собеседники"
 
@@ -67,6 +67,72 @@ class Merge(unittest.TestCase):
     def test_other_speaker_breaks_paragraph(self):
         out = merge(me=[(0, 2, "Раз."), (3.5, 4, "Три.")], them=[(2.5, 3, "Два.")])
         self.assertEqual(out, [(0, ME, "Раз."), (2.5, THEM, "Два."), (3.5, ME, "Три.")])
+
+
+class GroupSpeechTest(unittest.TestCase):
+    """Islands split at pauses longer than 10 s (MAX_GAP_S)."""
+
+    def test_short_pauses_stay_in_one_island(self):
+        self.assertEqual(group_speech([(1, 3), (4, 6), (12, 14)]), [(1, 14)])
+
+    def test_reply_minutes_later_gets_its_own_island(self):
+        # The daily-call case: replies minutes apart must not share an island.
+        self.assertEqual(group_speech([(70, 71), (148, 150), (382, 384)]), [(70, 71), (148, 150), (382, 384)])
+
+    def test_11_s_pause_splits(self):
+        self.assertEqual(group_speech([(0, 1), (12, 13)]), [(0, 1), (12, 13)])
+
+    def test_pause_of_exactly_10_s_kept(self):
+        self.assertEqual(group_speech([(0, 2), (12, 14)]), [(0, 14)])
+
+    def test_islands_have_no_length_limit(self):
+        self.assertEqual(group_speech([(0, 10), (11, 20), (21, 30)]), [(0, 30)])
+
+    def test_max_len_cuts_pieces_for_gigaam(self):
+        self.assertEqual(group_speech([(0, 10), (11, 20), (21, 30)], max_len=24), [(0, 20), (21, 30)])
+
+    def test_no_speech_no_islands(self):
+        self.assertEqual(group_speech([]), [])
+
+
+def seg(start, end, text, keep=True):
+    return SimpleNamespace(start=start, end=end, text=f" {text} ", keep=keep)
+
+
+class TranscribeTrackTest(unittest.TestCase):
+    """The per-group loop against a fake model: times, slices, clamping, filtering, progress."""
+
+    def run_track(self, groups, results, audio_s=200):
+        import numpy as np
+        audio = np.zeros(audio_s * 16000, np.float32)
+        pieces = []
+
+        def transcribe(piece):
+            pieces.append(len(piece))
+            return results.pop(0)
+
+        out = list(transcribe_track(audio, groups, transcribe, keep=lambda s: s.keep))
+        return [v for k, v in out if k == "segment"], [v for k, v in out if k == "progress"], pieces
+
+    def test_times_are_offset_by_group_start(self):
+        segs, _, _ = self.run_track([(10, 20), (100, 103)], [[seg(0.5, 2, "а")], [seg(1, 2.5, "б")]])
+        self.assertEqual(segs, [(10.5, 12, "а"), (101, 102.5, "б")])
+
+    def test_slices_are_cut_in_samples(self):
+        _, _, pieces = self.run_track([(10, 20), (100, 103)], [[], []])
+        self.assertEqual(pieces, [160000, 48000])
+
+    def test_segment_kept_inside_its_group(self):
+        segs, _, _ = self.run_track([(100, 103)], [[seg(25, 28, "x"), seg(2, 9, "y")]])
+        self.assertEqual(segs, [(103, 103, "x"), (102, 103, "y")])
+
+    def test_filtered_segments_dropped(self):
+        segs, _, _ = self.run_track([(0, 5)], [[seg(0, 1, "шум", keep=False), seg(1, 2, "да")]])
+        self.assertEqual(segs, [(1, 2, "да")])
+
+    def test_progress_after_every_segment_monotonic_up_to_last_group_end(self):
+        _, progress, _ = self.run_track([(0, 50), (60, 61)], [[seg(1, 10, "a"), seg(10, 40, "b")], [seg(0, 1, "c")]])
+        self.assertEqual(progress, [10, 40, 50, 61, 61])
 
 
 class Render(unittest.TestCase):

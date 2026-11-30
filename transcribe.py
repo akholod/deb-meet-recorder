@@ -114,6 +114,50 @@ def load_track(path, kind="them"):
     return x
 
 
+# Recognize speech in groups cut from the track (VAD), each with its true start time. Without
+# this, Whisper's own VAD packs speech separated by minutes of silence into one window and a
+# segment's timestamps stretch over the silence (a reply said at 06:22 came out as 02:30-06:24),
+# which misplaces it and makes the echo check compare it with dozens of other-side lines.
+# Whisper gets "islands": speech between pauses longer than MAX_GAP_S, of any length; inside an island
+# its own VAD still packs speech densely (speed and context as before). GigaAM will cut islands
+# further to 24 s pieces (its short-form limit) with max_len.
+MAX_GAP_S = 10.0    # a longer pause always starts a new group, so no segment can span it
+
+
+def group_speech(chunks, max_gap=MAX_GAP_S, max_len=None):
+    """VAD speech chunks [(start_s, end_s)] in order -> contiguous groups [(start_s, end_s)]: a group
+    keeps short pauses inside and ends at a pause longer than max_gap (or before exceeding max_len)."""
+    groups = []
+    for s, e in chunks:
+        if groups and s - groups[-1][1] <= max_gap and (max_len is None or e - groups[-1][0] <= max_len):
+            groups[-1] = (groups[-1][0], e)
+        else:
+            groups.append((s, e))
+    return groups
+
+
+def speech_groups(audio, sr=16000):
+    """Speech groups of a 16 kHz track, found by faster-whisper's Silero VAD."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    chunks = get_speech_timestamps(audio, VadOptions(max_speech_duration_s=20), sampling_rate=sr)
+    return group_speech([(c["start"] / sr, c["end"] / sr) for c in chunks])
+
+
+def transcribe_track(audio, groups, transcribe, keep, sr=16000):
+    """Recognize each speech group separately and yield ("segment", (start, end, text)) in track
+    time, plus ("progress", seconds) after every segment and group. transcribe(slice) -> segments
+    with .start/.end/.text (relative to the slice); keep(segment) decides what goes in."""
+    for g0, g1 in groups:
+        piece = audio[int(round(g0 * sr)):int(round(g1 * sr))]
+        for s in transcribe(piece):
+            st = g0 + min(max(s.start, 0.0), g1 - g0)   # never outside the group, never start > end
+            en = max(st, min(g1, g0 + s.end))
+            if keep(s):
+                yield "segment", (st, en, s.text.strip())
+            yield "progress", en
+        yield "progress", g1
+
+
 def dictionary_hotwords(d, model):
     """(hotwords text or None, kept terms) from meta.json, cut to whole terms within Whisper's
     hotwords limit. Prints "WARN ..." for the app when terms were dropped or unreadable;
@@ -163,16 +207,26 @@ def main():
     hotwords, kept_terms = dictionary_hotwords(d, model)
     print("PROGRESS 0", flush=True)
     done, segs = 0.0, {"me": [], "them": []}
+    def keep(s):
+        silent = s.no_speech_prob > 0.6 and s.avg_logprob < -0.7   # noise read as words
+        return not silent and not is_noise(s.text) and not is_term_echo(s.text, kept_terms)
+
     for name, audio in tracks.items():
-        # hotwords, not initial_prompt: without condition_on_previous_text faster-whisper drops
-        # the initial prompt after the first 30 s window; hotwords go into every window.
-        it, _ = model.transcribe(audio, language=None if a.lang == "auto" else a.lang, hotwords=hotwords,
-                                 vad_filter=True, beam_size=5, condition_on_previous_text=False)
-        for s in it:
-            silent = s.no_speech_prob > 0.6 and s.avg_logprob < -0.7   # noise read as words
-            if not silent and not is_noise(s.text) and not is_term_echo(s.text, kept_terms):
-                segs[name].append((s.start, s.end, s.text.strip()))
-            print(f"PROGRESS {min(1, (done + s.end) / total):.3f}", flush=True)
+        lang = None if a.lang == "auto" else a.lang
+        if lang is None:   # once per track: a lone "окей" island would otherwise be detected as English
+            lang = model.detect_language(audio, vad_filter=True)[0]
+
+        def transcribe(piece, lang=lang):
+            # hotwords, not initial_prompt: without condition_on_previous_text faster-whisper drops
+            # the initial prompt after the first 30 s window; hotwords go into every window.
+            return model.transcribe(piece, language=lang, hotwords=hotwords, vad_filter=True,
+                                    beam_size=5, condition_on_previous_text=False)[0]
+
+        for kind, value in transcribe_track(audio, speech_groups(audio), transcribe, keep):
+            if kind == "segment":
+                segs[name].append(value)
+            else:
+                print(f"PROGRESS {min(1, (done + value) / total):.3f}", flush=True)
         done += audio.size / 16000
 
     def atomic(name, text):   # a crash mid-write must not leave a truncated transcript behind
