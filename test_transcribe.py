@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from transcribe import dictionary_hotwords, is_noise, merge, render
+from transcribe import dictionary_hotwords, is_noise, load_track, merge, render
 
 ME, THEM = "Я", "Собеседники"
 
@@ -72,6 +72,113 @@ class Merge(unittest.TestCase):
 class Render(unittest.TestCase):
     def test_formats_timestamp_and_speaker(self):
         self.assertEqual(render([(3725.9, ME, "Текст")]), "**[01:02:05] Я:** Текст\n")
+
+
+def make_audio(path, lavfi):
+    import subprocess
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", lavfi, "-ac", "1", "-ar", "48000",
+                    "-c:a", "libopus", "-b:a", "64k", str(path)], check=True)
+
+
+def db(x):
+    import numpy as np
+    return 20 * np.log10(np.sqrt(np.mean(np.square(x))) + 1e-12)
+
+
+class LoadTrackTest(unittest.TestCase):
+    """Leveling before recognition, on the real ffmpeg: quiet speech up, clipping down."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_quiet_track_made_at_least_10_db_louder(self):
+        import subprocess
+        import numpy as np
+        make_audio(self.dir / "quiet.ogg", "sine=frequency=300:duration=8,volume=0.1")
+        raw = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(self.dir / "quiet.ogg"), "-ac", "1",
+                                            "-ar", "16000", "-f", "f32le", "-"], check=True,
+                                           capture_output=True).stdout, np.float32)
+        self.assertLess(db(raw), -35)   # setup: really quiet
+        self.assertGreater(db(load_track(self.dir / "quiet.ogg")[16000:]), db(raw[16000:]) + 10)
+
+    def test_clipping_track_capped_at_0_9(self):
+        make_audio(self.dir / "loud.ogg", "sine=frequency=300:duration=8,volume=8")   # driven into clipping
+        audio = load_track(self.dir / "loud.ogg")
+        self.assertLessEqual(float(abs(audio).max()), 0.9 + 0.01)
+
+    def test_silence_stays_silent(self):
+        make_audio(self.dir / "silence.ogg", "anullsrc=r=48000:cl=mono,atrim=duration=5")
+        audio = load_track(self.dir / "silence.ogg")
+        self.assertLess(float(abs(audio).max()), 1e-3)
+
+    def raw(self, path):
+        import subprocess
+        import numpy as np
+        return np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000",
+                                             "-f", "f32le", "-"], check=True, capture_output=True).stdout, np.float32)
+
+    def test_call_side_noise_raised_at_most_20_db(self):
+        make_audio(self.dir / "noise.ogg", "anoisesrc=color=pink:amplitude=0.01:duration=20:seed=1")   # ~ -55 dB
+        self.assertLessEqual(db(load_track(self.dir / "noise.ogg")), db(self.raw(self.dir / "noise.ogg")) + 21)
+
+    def test_stereo_input_still_capped_at_0_9(self):
+        import subprocess
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=6,volume=8",
+                        "-ac", "2", "-c:a", "libopus", "-b:a", "96k", str(self.dir / "stereo.ogg")], check=True)
+        self.assertLessEqual(float(abs(load_track(self.dir / "stereo.ogg")).max()), 0.9 + 0.01)
+
+    def test_no_time_shift_and_same_length(self):
+        # A 300 Hz burst starting at exactly 3.0 s must start at 3.0 s after leveling, in both tracks.
+        import numpy as np
+        make_audio(self.dir / "burst.ogg", "sine=frequency=300:duration=6,volume=0.5,"
+                                           "volume=enable='lt(t,3)':volume=0")
+        raw = self.raw(self.dir / "burst.ogg")
+        onset = lambda x: int(np.argmax(np.abs(x) > 0.01))
+        for kind in ("them", "me"):
+            with self.subTest(kind=kind):
+                out = load_track(self.dir / "burst.ogg", kind)
+                self.assertEqual(len(out), len(raw))
+                self.assertLessEqual(abs(onset(out) - onset(raw)), 32)   # 2 ms at 16 kHz
+
+    def test_mic_quiet_speech_raised_at_least_10_db(self):
+        make_audio(self.dir / "quiet.ogg", "sine=frequency=300:duration=8,volume=0.1")
+        self.assertGreater(db(load_track(self.dir / "quiet.ogg", "me")), db(self.raw(self.dir / "quiet.ogg")) + 10)
+
+    def test_mic_keeps_voice_to_echo_ratio(self):
+        # 4 s of "voice" then 4 s of "echo" 40 dB quieter: a static gain keeps that 40 dB gap.
+        import numpy as np
+        make_audio(self.dir / "echo.ogg", "sine=frequency=300:duration=8,volume=0.3,"
+                                          "volume=enable='gte(t,4)':volume=0.01")
+        raw, out = self.raw(self.dir / "echo.ogg"), load_track(self.dir / "echo.ogg", "me")
+        gap = lambda x: db(x[8000:56000]) - db(x[72000:120000])
+        self.assertAlmostEqual(gap(out), gap(raw), delta=1.5)
+
+    def test_mic_voice_already_at_target_not_boosted_by_long_pauses(self):
+        # 2 s of voice just above the -20 dB target, then 8 s of quiet room noise: the gain follows the voice,
+        # not the pauses, so the voice stays where it is.
+        import subprocess
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=2,volume=1.2",
+                        "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.01:duration=8:seed=2",
+                        "-filter_complex", "[0][1]concat=n=2:v=0:a=1", "-ac", "1", "-c:a", "libopus", "-b:a", "64k",
+                        str(self.dir / "voice_pause.ogg")], check=True)
+        raw, out = self.raw(self.dir / "voice_pause.ogg"), load_track(self.dir / "voice_pause.ogg", "me")
+        self.assertAlmostEqual(db(out[4000:28000]), db(raw[4000:28000]), delta=1.5)
+
+    def test_mic_noise_raised_at_most_20_db_and_peaks_capped(self):
+        make_audio(self.dir / "noise.ogg", "anoisesrc=color=pink:amplitude=0.01:duration=20:seed=1")
+        out = load_track(self.dir / "noise.ogg", "me")
+        self.assertLessEqual(db(out), db(self.raw(self.dir / "noise.ogg")) + 20.5)
+        make_audio(self.dir / "loud.ogg", "sine=frequency=300:duration=4,volume=8")
+        self.assertLessEqual(float(abs(load_track(self.dir / "loud.ogg", "me")).max()), 0.9)
+
+    def test_unreadable_track_is_none(self):
+        (self.dir / "broken.ogg").write_bytes(b"not audio")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(load_track(self.dir / "broken.ogg"))
 
 
 # The real large-v3-turbo tokenizer (pinned revision), so counts match faster-whisper exactly.

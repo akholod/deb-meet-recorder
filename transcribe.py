@@ -3,6 +3,7 @@ Usage: transcribe.py DIR [--lang ru|uk|en|auto] [--model large-v3-turbo]
 Runs under the faster-whisper venv. Prints 'PROGRESS <0..1>' lines for the UI."""
 import re
 import unicodedata
+from pathlib import Path
 
 from terms import is_term_echo
 from difflib import SequenceMatcher
@@ -71,6 +72,48 @@ def render(lines):
     return "\n\n".join(f"**[{hms(s)}] {who}:** {text}" for s, who, text in lines) + "\n"
 
 
+# Level the tracks before VAD and Whisper (in memory; the recorded .ogg stay as they are).
+# A quiet mic (-43 dB on a real call) left Whisper with two 4-minute segments; the call side
+# clipped at 0 dB.
+# - Call side ("them"): dynaudnorm evens out speech per 150 ms frame (max gain 20 dB), then a
+#   limiter caps peaks at 0.9. Downmixed to mono first, so the limiter is the last stage;
+#   level=0: no auto make-up gain; latency=1: no 5 ms shift.
+# - Mic ("me"): one static gain for the whole track from the level of your speech. Dynamic gain
+#   would lift pauses where only the speakers' echo plays by up to 20 dB relative to your voice
+#   and turn that echo into "Я" lines; a static gain keeps the voice/echo ratio as recorded.
+LEVELING = "aformat=channel_layouts=mono,dynaudnorm=f=150:g=15:p=0.9,alimiter=limit=0.9:level=0:latency=1"
+MIC_TARGET_DB, MIC_MAX_GAIN_DB, PEAK = -20, 20, 0.9
+
+
+def mic_gain(x):
+    """Static gain (linear) bringing speech to MIC_TARGET_DB: the 95th percentile of 50 ms frame
+    RMS above -60 dB is "speech level", not pauses. Never attenuates, never more than +20 dB."""
+    import numpy as np
+    frames = x[: len(x) // 800 * 800].reshape(-1, 800)
+    rms = np.sqrt((frames.astype(np.float64) ** 2).mean(1)) if len(frames) else np.zeros(0)
+    loud = rms[rms > 10 ** (-60 / 20)]
+    if not loud.size:
+        return 1.0
+    return float(min(10 ** (MIC_MAX_GAIN_DB / 20), max(1.0, 10 ** (MIC_TARGET_DB / 20) / np.percentile(loud, 95))))
+
+
+def load_track(path, kind="them"):
+    """16 kHz mono float32 of a recorded track, leveled for its kind ("me" or "them");
+    None if ffmpeg can't read it."""
+    import subprocess, sys
+    import numpy as np
+    flt = ["-af", LEVELING] if kind != "me" else []
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), *flt, "-ac", "1", "-ar", "16000",
+                        "-f", "f32le", "-"], capture_output=True)
+    if r.returncode:   # one broken track must not cost the other one
+        print(f"skip {Path(path).name}: {r.stderr.decode(errors='replace').strip()}", file=sys.stderr)
+        return None
+    x = np.frombuffer(r.stdout, dtype=np.float32)
+    if kind == "me":   # soft limit after the gain: tanh is ~linear for speech, rounds off peaks
+        x = (np.tanh(x * mic_gain(x) / PEAK) * PEAK).astype(np.float32)
+    return x
+
+
 def dictionary_hotwords(d, model):
     """(hotwords text or None, kept terms) from meta.json, cut to whole terms within Whisper's
     hotwords limit. Prints "WARN ..." for the app when terms were dropped or unreadable;
@@ -110,15 +153,7 @@ def main():
     d = Path(a.dir)
     revisions = {"large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"}
 
-    def load(path):
-        r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000",
-                            "-f", "f32le", "-"], capture_output=True)
-        if r.returncode:   # one broken track must not cost the other one
-            print(f"skip {path.name}: {r.stderr.decode(errors='replace').strip()}", file=sys.stderr)
-            return None
-        return np.frombuffer(r.stdout, dtype=np.float32)
-
-    tracks = {name: load(d / f"{name}.ogg") for name in ("me", "them") if (d / f"{name}.ogg").exists()}
+    tracks = {name: load_track(d / f"{name}.ogg", name) for name in ("me", "them") if (d / f"{name}.ogg").exists()}
     tracks = {k: v for k, v in tracks.items() if v is not None and v.size}
     if not tracks:
         sys.exit("нет пригодных аудиодорожек")
