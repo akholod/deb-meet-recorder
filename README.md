@@ -7,6 +7,8 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
   private PipeWire null sink). The transcript labels lines **Я** / **Собеседники**.
 - Tray icon: start/stop, red dot while recording, open window. Closing the window keeps
   the app (and a recording) running in the tray.
+- Call detection: when a call app (see `MEETREC_APPS`) opens the microphone, a notification
+  offers to record; when the call ends during a recording, it offers to stop. Toggle in ☰.
 - Files: `~/Meetings/<date>_<title>/` — audio, `transcript.md`, `summary.md`.
 
 ## Requirements
@@ -34,7 +36,7 @@ To start at login, tick **Запускать при входе в систему
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls
 ```
 
 Tell other participants the call is being recorded.

@@ -11,6 +11,7 @@ from pathlib import Path
 from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
 
 import autostart
+from calls import CallsWatcher, mic_users, prompt_for
 from recorder import Recorder, cleanup, die_with_parent
 from tray import Tray
 
@@ -94,7 +95,69 @@ class Window(Adw.ApplicationWindow):
         conn = app.get_dbus_connection()
         self.tray = Tray(conn, lambda: self.on_record(None), self.show_window, self.quit_request) \
             if conn and Tray.available(conn) else None
+        self.setup_call_detection(app)
         self.reload()
+
+    # ---------- call detection ----------
+    def setup_call_detection(self, app):
+        self.watcher = CallsWatcher()
+        detect = Gio.SimpleAction.new_stateful("detect-calls", None,
+                                               GLib.Variant("b", self.cfg.get("detect_calls", True)))
+        detect.connect("change-state", self.on_detect_toggle)
+        app.add_action(detect)
+        # Buttons of the call notifications.
+        for name, cb in (("record-start", lambda *_: self.recorder or self.on_record(None)),
+                         ("record-stop", lambda *_: self.recorder and self.stop_recording()),
+                         ("call-dismiss", lambda *_: app.withdraw_notification("call"))):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            app.add_action(act)
+        threading.Thread(target=self.poll_calls, daemon=True).start()
+
+    def on_detect_toggle(self, act, value):
+        act.set_state(value)
+        self.cfg["detect_calls"] = value.get_boolean()
+        self.watcher = CallsWatcher()   # start fresh when turned back on
+        self.get_application().withdraw_notification("call")
+        try:
+            self.save_cfg()
+        except OSError as e:
+            self.toast(f"Настройка не сохранена: {e}")
+
+    def poll_calls(self):
+        while True:
+            time.sleep(1)
+            if not self.cfg.get("detect_calls", True):
+                continue
+            try:
+                users = mic_users()
+            except Exception:  # noqa: BLE001 — PipeWire hiccup: skip, don't read it as "call ended"
+                continue
+            GLib.idle_add(self.on_call_sample, users, time.monotonic())
+
+    def on_call_sample(self, users, now):
+        if not self.cfg.get("detect_calls", True) or self.quit_when_idle:   # asked to quit: no prompts
+            return
+        app = self.get_application()
+        for event, name in self.watcher.update(users, now):
+            action = prompt_for(event, bool(self.recorder), self.watcher.in_call())
+            if action == "withdraw":
+                app.withdraw_notification("call")
+            elif action == "record":
+                self.notify_call("Идёт звонок — записать?", f"{name} использует микрофон",
+                                 ("Записать", "app.record-start"), ("Не сейчас", "app.call-dismiss"))
+            elif action == "stop":
+                self.notify_call("Звонок закончился — остановить запись?",
+                                 f"{name} больше не использует микрофон",
+                                 ("Остановить", "app.record-stop"), ("Продолжить", "app.call-dismiss"))
+
+    def notify_call(self, title, body, *buttons):
+        n = Gio.Notification.new(title)
+        n.set_body(body)
+        n.set_priority(Gio.NotificationPriority.HIGH)
+        for label, action in buttons:
+            n.add_button(label, action)
+        self.get_application().send_notification("call", n)
 
     # ---------- UI ----------
     def build_sidebar(self):
@@ -126,6 +189,7 @@ class Window(Adw.ApplicationWindow):
         tv = Adw.ToolbarView(content=box)
         menu = Gio.Menu()
         menu.append("Запускать при входе в систему (в трее)", "app.autostart")
+        menu.append("Предлагать запись при начале звонка", "app.detect-calls")
         header = Adw.HeaderBar()
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
                                        tooltip_text="Настройки"))
@@ -266,13 +330,19 @@ class Window(Adw.ApplicationWindow):
         except Exception as e:  # noqa: BLE001 — show any setup failure to the user
             shutil.rmtree(path, ignore_errors=True)
             self.toast(f"Не удалось начать запись: {e}")
+            if not self.get_visible():   # started from the tray or a notification
+                n = Gio.Notification.new("Запись не началась")
+                n.set_body(str(e))
+                self.get_application().send_notification("record-error", n)
             return
         self.recorder, self.rec_meeting, self.rec_started = rec, m, time.monotonic()
+        self.quit_when_idle = False   # a new recording outweighs an earlier «Выход»
         self.rec_btn.set_css_classes(["destructive-action", "pill"])
         self.title_entry.set_sensitive(False)
         self.reload(select=path)
         self.tick()
         self.tick_id = GLib.timeout_add_seconds(1, self.tick)
+        self.get_application().withdraw_notification("call")   # "record?" prompt is answered
 
     def tick(self):
         if not self.recorder:
@@ -290,6 +360,7 @@ class Window(Adw.ApplicationWindow):
     def stop_recording(self):
         rec, m = self.recorder, self.rec_meeting
         self.recorder = self.rec_meeting = None
+        self.get_application().withdraw_notification("call")   # "stop?" prompt is answered
         if self.tick_id:
             GLib.source_remove(self.tick_id)
             self.tick_id = None
@@ -338,7 +409,7 @@ class Window(Adw.ApplicationWindow):
             n = Gio.Notification.new("Ошибка обработки" if err else "Запись обработана")
             n.set_body(err or f"«{Meeting(path).title}»: транскрипт и саммари готовы")
             self.get_application().send_notification(f"done-{path.name}", n)
-        if self.quit_when_idle and not self.pending:
+        if self.quit_when_idle and not self.pending and not self.recorder:
             self.get_application().quit()
 
     def worker(self):
@@ -496,6 +567,10 @@ class App(Adw.Application):
 
     def do_activate(self):   # D-Bus activation, e.g. a click on a notification
         self.show(hidden=False)
+
+    def do_shutdown(self):
+        self.withdraw_notification("call")   # its buttons would point at a dead process
+        Adw.Application.do_shutdown(self)
 
     def show(self, hidden):
         try:
