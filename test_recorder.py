@@ -279,5 +279,99 @@ class FollowMicTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+class GuardTest(unittest.TestCase):
+    """The crash guard: a real process, against a fake pactl that only logs its calls."""
+
+    def setUp(self):
+        import os, subprocess, tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log = Path(self.tmp.name) / "pactl.log"
+        fake = Path(self.tmp.name) / "pactl"
+        fake.write_text(f'#!/bin/sh\necho "$*" >> {self.log}\n')
+        fake.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{self.tmp.name}:{os.environ['PATH']}"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app = subprocess.Popen(["sleep", "30"])   # stands in for the app
+        self.addCleanup(lambda: self.app.poll() is None and self.app.kill())
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def guard(self):
+        g = recorder.start_guard(self.app.pid)
+        self.addCleanup(lambda: g.poll() is None and g.kill())   # before the fake pactl goes away
+        return g
+
+    def test_app_killed_guard_cleans_up(self):
+        g = self.guard()
+        self.app.kill()
+        g.wait(timeout=10)
+        self.assertIn("list short modules", self.calls())
+
+    def test_guard_stopped_after_normal_stop_does_nothing(self):
+        import time
+        g = self.guard()
+        time.sleep(0.5)   # let it start waiting
+        self.assertIsNone(g.poll())   # it is watching, not gone
+        g.terminate()
+        g.wait(timeout=10)
+        self.app.kill()
+        time.sleep(0.5)
+        self.assertEqual(self.calls(), [])
+
+
+class GuardWaitTest(unittest.TestCase):
+    def test_pidfd_error_falls_back_to_waiting_and_still_cleans_up(self):
+        import os, subprocess
+        dead = subprocess.Popen(["true"]); dead.wait()
+        cleaned = []
+        with mock.patch.object(os, "pidfd_open", side_effect=OSError(38, "Function not implemented"), create=True), \
+                mock.patch.object(recorder, "cleanup", lambda: cleaned.append(True)):
+            recorder.guard(dead.pid)
+        self.assertEqual(cleaned, [True])
+
+
+class StopTest(unittest.TestCase):
+    def test_guard_stopped_only_after_cleanup(self):
+        order = []
+        rec = Recorder(Path("/nonexistent"))
+        rec._guard = mock.Mock(terminate=lambda: order.append("guard"), wait=lambda timeout: None)
+        with mock.patch.object(recorder, "cleanup", lambda: order.append("cleanup")):
+            rec.stop()
+        self.assertEqual((order, rec._guard), (["cleanup", "guard"], None))
+
+    def test_failed_cleanup_keeps_guard_for_the_crash_case(self):
+        rec = Recorder(Path("/nonexistent"))
+        guard = rec._guard = mock.Mock()
+        with mock.patch.object(recorder, "cleanup", side_effect=PactlError("stalled")):
+            with self.assertRaises(PactlError):
+                rec.stop()
+        guard.terminate.assert_not_called()
+
+
+class DropSlicesTest(unittest.TestCase):
+    def test_only_folders_of_dead_processes_removed(self):
+        import os, subprocess, tempfile
+        from transcribe import drop_slices
+        dead = subprocess.Popen(["true"]); dead.wait()
+        with tempfile.TemporaryDirectory() as root:
+            for pid in (dead.pid, os.getpid()):
+                (Path(root) / f"meetrec-{pid}-x").mkdir()
+                (Path(root) / f"meetrec-{pid}-x" / "piece.wav").write_bytes(b"x")
+            (Path(root) / "meetrec-abc").mkdir()   # not ours by name: left alone
+            drop_slices(root)
+            self.assertEqual(sorted(f.name for f in Path(root).iterdir()), sorted(["meetrec-abc", f"meetrec-{os.getpid()}-x"]))
+
+    def test_own_folders_removed_on_termination(self):
+        import os, tempfile
+        from transcribe import drop_slices
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / f"meetrec-{os.getpid()}-x").mkdir()
+            drop_slices(root, only_dead=False)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

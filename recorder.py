@@ -3,12 +3,16 @@ Call apps' streams are moved to a private null sink "meetrec"; a loopback plays 
 on the default output so you still hear the call. The mic goes through a second null sink
 "meetrec_mic" fed by a loopback from the mic the call app uses (or the default one), so
 switching mics re-links that loopback while the recording stream stays continuous.
-Everything is undone on stop()."""
+Everything is undone on stop(); if the app dies without it (SIGKILL, a crash), a guard
+process undoes it at once — PipeWire keeps modules after the client that loaded them is gone.
+`python3 recorder.py --guard PID` is that guard."""
 import ctypes
 import json
 import os
+import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -118,6 +122,7 @@ class Recorder:
         self.error = None        # set by the watcher when a track stops being written
         self._stop = threading.Event()
         self._watcher = None
+        self._guard = None
 
     def start(self):
         try:
@@ -128,6 +133,7 @@ class Recorder:
 
     def _start(self):
         cleanup()
+        self._guard = start_guard()
         default = pactl("get-default-sink")
         if not default or default in (SINK, MIC_SINK):
             raise RuntimeError("Не найден аудиовыход по умолчанию")
@@ -154,6 +160,9 @@ class Recorder:
             ff = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                                    "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "-",
                                    "-c:a", "libopus", "-b:a", "32k", "-application", "voip",
+                                   # each Ogg page to disk when done: if ffmpeg is SIGKILLed with the
+                                   # app's whole scope, its 32 KB buffer (~8 s of audio) is not lost
+                                   "-flush_packets", "1",
                                    str(self.out_dir / f"{name}.ogg")], stdin=parec.stdout)
             parec.stdout.close()
             self.procs += [parec, ff]
@@ -257,8 +266,8 @@ class Recorder:
 
     def stop(self):
         self._stop.set()
-        if self._watcher:
-            self._watcher.join(timeout=5)
+        if self._watcher:   # fully: a pass still running could load a module after cleanup()
+            self._watcher.join()   # bounded: every pactl call has a 5 s timeout
         for p in self.procs[::2]:       # parec: EOF lets ffmpeg finalize the file
             p.terminate()
         for p in self.procs:
@@ -267,6 +276,61 @@ class Recorder:
             except subprocess.TimeoutExpired:
                 p.kill()
         cleanup()
+        if self._guard:   # done here: the guard must not clean up after a later recording
+            self._guard.terminate()
+            self._guard.wait(timeout=5)
+            self._guard = None
+
+
+GUARD_LOG = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                         "meet-rec-guard.log")
+
+
+def start_guard(pid=None):
+    """Guard process for this recording: survives the app and runs cleanup() the moment the
+    app's process ends. Terminate it after a normal stop. Own session (no terminal signals), no
+    death signal, and its own systemd scope where available: systemd-oomd or `systemctl kill`
+    stop a whole scope, the app's would take the guard with it."""
+    cmd = [sys.executable, os.path.abspath(__file__), "--guard", str(pid or os.getpid())]
+    os.makedirs(os.path.dirname(GUARD_LOG), exist_ok=True)
+    with open(GUARD_LOG, "a") as log:
+        spawn = lambda prefix: subprocess.Popen(prefix + cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=log, start_new_session=True)
+        try:   # systemd-run --scope execs the command, so the process is the guard itself
+            g = spawn(["systemd-run", "--user", "--scope", "--collect", "--quiet"])
+            g.wait(timeout=0.3)   # ended at once: systemd-run could not reach the user manager
+        except subprocess.TimeoutExpired:
+            return g
+        except OSError:   # no systemd-run
+            pass
+        return spawn([])   # a plain process, still outside the app's session
+
+
+def running(pid):
+    """pid exists and is not a zombie (a dead child its parent has not reaped yet)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def guard(pid):
+    """Wait for process pid to end, then undo the routing it left behind. pidfd wakes up at
+    once; Python builds without os.pidfd_open check /proc twice a second."""
+    try:
+        select.select([os.pidfd_open(pid)], [], [])
+    except ProcessLookupError:   # already gone
+        pass
+    except (AttributeError, OSError):   # no pidfd here (old kernel, sandbox, Python build)
+        while running(pid):
+            time.sleep(0.5)
+    for attempt in range(3):   # PipeWire may be busy right after the crash
+        try:
+            return cleanup()
+        except Exception as e:  # noqa: BLE001 — logged; the next attempt may get through
+            print(f"guard {pid}: cleanup failed ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+            time.sleep(2)
 
 
 def cleanup():
@@ -278,3 +342,7 @@ def cleanup():
                 pactl("move-sink-input", str(si["index"]), default)
     for m in our_modules():
         pactl("unload-module", m)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--guard"]:
+    guard(int(sys.argv[2]))

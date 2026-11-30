@@ -207,6 +207,24 @@ def write_wav(path, x, sr=16000):
         w.writeframes(pcm.tobytes())
 
 
+def slice_prefix(pid=None):
+    """Temporary folders for GigaAM's WAV slices are named by the owning process, so the next run
+    can tell an abandoned one (process killed with SIGKILL, e.g. by the OOM killer) from a live one."""
+    import os
+    return f"meetrec-{pid or os.getpid()}-"
+
+
+def drop_slices(tmp_root, only_dead=True):
+    """Delete slice folders under tmp_root: of processes no longer running, or (only_dead=False)
+    this process's own. They hold pieces of meeting audio."""
+    import os, re, shutil
+    from recorder import running
+    for f in Path(tmp_root).glob("meetrec-*-*"):
+        m = re.fullmatch(r"meetrec-(\d+)-.*", f.name)
+        if m and (not running(int(m.group(1))) if only_dead else int(m.group(1)) == os.getpid()):
+            shutil.rmtree(f, ignore_errors=True)
+
+
 def gigaam_transcriber(recognize_file, sr=16000, max_s=GIGAAM_MAX_S):
     """transcribe(piece) for transcribe_track over GigaAM's file-only API: one segment per
     max_s slice of the piece (VAD groups fit in one), none for empty text.
@@ -215,7 +233,7 @@ def gigaam_transcriber(recognize_file, sr=16000, max_s=GIGAAM_MAX_S):
 
     def transcribe(piece):
         out, step = [], int(max_s * sr)
-        with tempfile.TemporaryDirectory(prefix="meetrec-") as tmp:
+        with tempfile.TemporaryDirectory(prefix=slice_prefix()) as tmp:
             wav = Path(tmp) / "piece.wav"
             for i in range(0, len(piece), step):
                 write_wav(wav, piece[i:i + step], sr)
@@ -270,7 +288,7 @@ def dictionary_hotwords(d, model):
 
 
 def main():
-    import argparse, json, os, subprocess, sys
+    import argparse, json, os, signal, subprocess, sys, tempfile
     from pathlib import Path
     import numpy as np
 
@@ -283,6 +301,20 @@ def main():
     if a.engine == "gigaam" and a.lang != "ru":
         p.error("GigaAM распознаёт только русский: --lang ru")
     d = Path(a.dir)
+
+    # The app stops us with SIGTERM (its exit, logout, PR_SET_PDEATHSIG). The default action
+    # would leave GigaAM's WAV slice (meeting audio) in /tmp; SystemExit could wait minutes for
+    # a model download's thread pool. So: ignore a second SIGTERM, delete our slices and the
+    # half-written .tmp files, exit at once.
+    def on_term(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        drop_slices(tempfile.gettempdir(), only_dead=False)
+        for name in ("transcript.md.tmp", "segments.json.tmp"):
+            (d / name).unlink(missing_ok=True)
+        os._exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    drop_slices(tempfile.gettempdir())   # left by a run that was killed outright
+
     revisions = {"large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"}
 
     tracks = {name: load_track(d / f"{name}.ogg", name) for name in ("me", "them") if (d / f"{name}.ogg").exists()}

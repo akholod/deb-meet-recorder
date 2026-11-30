@@ -86,7 +86,16 @@ To start at login, tick **Запускать при входе в систему
 ~/.local/share/meet-rec/venv/bin/python -m unittest test_transcribe test_clean test_autostart test_calls test_projects test_templates test_terms test_retention test_recorder
 ```
 
-If the app is killed mid-recording, its PipeWire loopbacks may keep the mic open (GNOME shows
-the mic in use) until the app starts again and cleans them up.
+Quitting leaves nothing behind: «Выход» stops the recording at once (PipeWire modules unloaded,
+mic released) and quits when the transcription and summary are done; SIGTERM or logout stops
+the recording and the transcription/summary processes and quits (a few seconds while the
+audio files are finalized). PipeWire keeps modules after the process that loaded them dies, so
+each recording runs a small guard (`recorder.py --guard`, in its own systemd scope): if the
+app is killed or crashes, even with its whole scope (systemd-oomd), it moves the call audio
+back to the speakers and unloads the modules within a second; its errors go to
+`~/.local/state/meet-rec-guard.log`. Audio is flushed page by page, so such a kill loses under
+a second of it. GigaAM's temporary audio slices are removed on SIGTERM, and slices of a
+process killed outright are removed by the next transcription.
+Closing the window keeps the app in the tray.
 
 Tell other participants the call is being recorded.
