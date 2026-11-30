@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from transcribe import dictionary_hotwords, group_speech, is_noise, load_track, merge, render, transcribe_track
+from transcribe import (dictionary_hotwords, engine_for, gigaam_transcriber, group_speech, is_noise, load_track,
+                        merge, render, transcribe_track, write_wav)
 
 ME, THEM = "Я", "Собеседники"
 
@@ -133,6 +134,73 @@ class TranscribeTrackTest(unittest.TestCase):
     def test_progress_after_every_segment_monotonic_up_to_last_group_end(self):
         _, progress, _ = self.run_track([(0, 50), (60, 61)], [[seg(1, 10, "a"), seg(10, 40, "b")], [seg(0, 1, "c")]])
         self.assertEqual(progress, [10, 40, 50, 61, 61])
+
+
+class EngineForTest(unittest.TestCase):
+    """GigaAM knows only Russian: every other language stays on Whisper whatever the setting."""
+
+    def test_russian_with_gigaam_setting(self):
+        self.assertEqual(engine_for("ru", "gigaam"), "gigaam")
+
+    def test_russian_with_whisper_setting(self):
+        self.assertEqual(engine_for("ru", "whisper"), "whisper")
+
+    def test_other_languages_always_whisper(self):
+        self.assertEqual([engine_for(lang, "gigaam") for lang in ("uk", "en", "auto")],
+                         ["whisper", "whisper", "whisper"])
+
+
+class GigaamTranscriberTest(unittest.TestCase):
+    """GigaAM reads only files: each piece goes to it as a 16 kHz 16-bit mono WAV,
+    at most 24 s at a time (its limit is 25 s), and comes back as segments in piece time."""
+
+    def fake(self, texts):
+        calls = []
+
+        def recognize(path):
+            import wave
+            with wave.open(path) as w:
+                calls.append((w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()))
+            return texts.pop(0)
+        return recognize, calls
+
+    def test_piece_becomes_one_segment_spanning_it(self):
+        import numpy as np
+        recognize, calls = self.fake([" Привет, Лёш. "])
+        segs = gigaam_transcriber(recognize)(np.zeros(3 * 16000, np.float32))
+        self.assertEqual([(s.start, s.end, s.text) for s in segs], [(0.0, 3.0, "Привет, Лёш.")])
+        self.assertEqual(calls, [(16000, 1, 2, 48000)])
+
+    def test_empty_text_gives_no_segment(self):
+        import numpy as np
+        recognize, _ = self.fake(["  "])
+        self.assertEqual(gigaam_transcriber(recognize)(np.zeros(16000, np.float32)), [])
+
+    def test_piece_over_24_s_sent_in_slices(self):
+        import numpy as np
+        recognize, calls = self.fake(["раз", "два"])
+        segs = gigaam_transcriber(recognize)(np.zeros(30 * 16000, np.float32))
+        self.assertEqual([(s.start, s.end, s.text) for s in segs], [(0.0, 24.0, "раз"), (24.0, 30.0, "два")])
+        self.assertEqual([c[3] for c in calls], [384000, 96000])
+
+    def test_segments_land_at_track_time(self):
+        import numpy as np
+        recognize, _ = self.fake(["Да, сегодня добавлю."])
+        out = list(transcribe_track(np.zeros(200 * 16000, np.float32), [(100, 103)],
+                                    gigaam_transcriber(recognize), keep=lambda s: True))
+        self.assertEqual([v for k, v in out if k == "segment"], [(100.0, 103.0, "Да, сегодня добавлю.")])
+
+
+class WriteWavTest(unittest.TestCase):
+    def test_samples_scaled_to_16_bit_and_clipped(self):
+        import wave
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.wav"
+            write_wav(path, np.array([0.5, -0.5, 1.5, -1.5], np.float32))
+            with wave.open(str(path)) as w:
+                pcm = np.frombuffer(w.readframes(4), "<i2").tolist()
+        self.assertEqual(pcm, [16383, -16383, 32767, -32767])
 
 
 class Render(unittest.TestCase):

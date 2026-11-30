@@ -1,6 +1,6 @@
 """Transcribe a meeting folder: me.ogg (mic) + them.ogg (call app) -> transcript.md.
-Usage: transcribe.py DIR [--lang ru|uk|en|auto] [--model large-v3-turbo]
-Runs under the faster-whisper venv. Prints 'PROGRESS <0..1>' lines for the UI."""
+Usage: transcribe.py DIR [--lang ru|uk|en|auto] [--engine whisper|gigaam] [--model large-v3-turbo]
+Runs under the recognition venv (requirements.txt). Prints 'PROGRESS <0..1>' lines for the UI."""
 import re
 import unicodedata
 from pathlib import Path
@@ -136,11 +136,11 @@ def group_speech(chunks, max_gap=MAX_GAP_S, max_len=None):
     return groups
 
 
-def speech_groups(audio, sr=16000):
+def speech_groups(audio, sr=16000, max_len=None):
     """Speech groups of a 16 kHz track, found by faster-whisper's Silero VAD."""
     from faster_whisper.vad import VadOptions, get_speech_timestamps
     chunks = get_speech_timestamps(audio, VadOptions(max_speech_duration_s=20), sampling_rate=sr)
-    return group_speech([(c["start"] / sr, c["end"] / sr) for c in chunks])
+    return group_speech([(c["start"] / sr, c["end"] / sr) for c in chunks], max_len=max_len)
 
 
 def transcribe_track(audio, groups, transcribe, keep, sr=16000):
@@ -158,16 +158,86 @@ def transcribe_track(audio, groups, transcribe, keep, sr=16000):
         yield "progress", g1
 
 
+# GigaAM-v3 (ai-sage, Russian only): in the A/B on a real call it beat Whisper turbo on text
+# (punctuation, case, names, anglicisms) and ran 3x faster on CPU; see TASK-12. No hotwords.
+# trust_remote_code runs the repo's Python, so it is pinned to a reviewed commit (branch e2e_rnnt).
+GIGAAM_REPO, GIGAAM_REV = "ai-sage/GigaAM-v3", "7655ad717f8122257385bb4b2f373db3697e8680"
+GIGAAM_MAX_S = 24   # its transcribe() refuses audio over 25 s
+
+
+def load_gigaam():
+    """GigaAM-v3 at the pinned revision. Its code imports pyannote only inside transcribe_longform,
+    never called here (pieces are <= 24 s), but transformers checks every import of the file up
+    front: pyannote alone is left out of that check instead of installing ~200 MB for it."""
+    import transformers.dynamic_module_utils as dmu
+    from transformers import AutoModel
+    real = dmu.get_imports
+    dmu.get_imports = lambda f: [m for m in real(f) if m != "pyannote"]
+    try:
+        return AutoModel.from_pretrained(GIGAAM_REPO, revision=GIGAAM_REV, trust_remote_code=True)
+    finally:
+        dmu.get_imports = real
+
+
+# app.py imports this under the system Python: keep module-level imports stdlib + terms only.
+def engine_for(lang, ru_model):
+    """Recognizer for a meeting language: GigaAM only knows Russian, Whisper does the rest."""
+    return "gigaam" if lang == "ru" and ru_model == "gigaam" else "whisper"
+
+
+class Segment:
+    def __init__(self, start, end, text):
+        self.start, self.end, self.text = start, end, text
+
+
+def write_wav(path, x, sr=16000):
+    """float32 [-1, 1] samples -> 16-bit mono WAV (clipped, not wrapped, outside the range)."""
+    import wave
+    import numpy as np
+    pcm = (np.clip(x, -1.0, 1.0) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+
+
+def gigaam_transcriber(recognize_file, sr=16000, max_s=GIGAAM_MAX_S):
+    """transcribe(piece) for transcribe_track over GigaAM's file-only API: one segment per
+    max_s slice of the piece (VAD groups fit in one), none for empty text.
+    recognize_file(wav_path) -> text."""
+    import tempfile
+
+    def transcribe(piece):
+        out, step = [], int(max_s * sr)
+        with tempfile.TemporaryDirectory(prefix="meetrec-") as tmp:
+            wav = Path(tmp) / "piece.wav"
+            for i in range(0, len(piece), step):
+                write_wav(wav, piece[i:i + step], sr)
+                text = recognize_file(str(wav))
+                text = (text if isinstance(text, str) else getattr(text, "text", "")).strip()
+                if text:
+                    out.append(Segment(i / sr, min(len(piece), i + step) / sr, text))
+        return out
+    return transcribe
+
+
+def meta_terms(d):
+    """Dictionary terms saved in the meeting's meta.json ([] if none); raises if it is unreadable."""
+    import json
+    from terms import parse_terms
+    meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    raw = meta.get("terms") if isinstance(meta, dict) else None
+    return parse_terms("\n".join(x for x in raw if isinstance(x, str))) if isinstance(raw, list) else []
+
+
 def dictionary_hotwords(d, model):
     """(hotwords text or None, kept terms) from meta.json, cut to whole terms within Whisper's
     hotwords limit. Prints "WARN ..." for the app when terms were dropped or unreadable;
     a broken dictionary never stops the transcription."""
-    import json
-    from terms import fit, hotwords_text, parse_terms
+    from terms import fit, hotwords_text
     try:
-        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-        raw = meta.get("terms") if isinstance(meta, dict) else None
-        wanted = parse_terms("\n".join(x for x in raw if isinstance(x, str))) if isinstance(raw, list) else []
+        wanted = meta_terms(d)
         if not wanted:
             return None, []
         from faster_whisper.tokenizer import Tokenizer
@@ -187,13 +257,15 @@ def main():
     import argparse, json, os, subprocess, sys
     from pathlib import Path
     import numpy as np
-    from faster_whisper import WhisperModel
 
     p = argparse.ArgumentParser()
     p.add_argument("dir")
     p.add_argument("--lang", default="ru")
+    p.add_argument("--engine", choices=("whisper", "gigaam"), default="whisper")
     p.add_argument("--model", default="large-v3-turbo")
     a = p.parse_args()
+    if a.engine == "gigaam" and a.lang != "ru":
+        p.error("GigaAM распознаёт только русский: --lang ru")
     d = Path(a.dir)
     revisions = {"large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"}
 
@@ -202,27 +274,44 @@ def main():
     if not tracks:
         sys.exit("нет пригодных аудиодорожек")
     total = sum(x.size for x in tracks.values()) / 16000 or 1
-    model = WhisperModel(a.model, device="cpu", compute_type="int8",
-                         cpu_threads=os.cpu_count(), revision=revisions.get(a.model))
-    hotwords, kept_terms = dictionary_hotwords(d, model)
-    print("PROGRESS 0", flush=True)
-    done, segs = 0.0, {"me": [], "them": []}
-    def keep(s):
-        silent = s.no_speech_prob > 0.6 and s.avg_logprob < -0.7   # noise read as words
-        return not silent and not is_noise(s.text) and not is_term_echo(s.text, kept_terms)
 
-    for name, audio in tracks.items():
-        lang = None if a.lang == "auto" else a.lang
-        if lang is None:   # once per track: a lone "окей" island would otherwise be detected as English
-            lang = model.detect_language(audio, vad_filter=True)[0]
+    if a.engine == "gigaam":
+        transcribe = gigaam_transcriber(load_gigaam().transcribe)
+        max_len = GIGAAM_MAX_S
+        try:
+            if meta_terms(d):
+                print("WARN Словарь терминов не применён: GigaAM не принимает подсказок "
+                      "(словарь работает с Whisper)", flush=True)
+        except Exception:  # noqa: BLE001 — the warning is optional
+            pass
+        # Only empty text: is_noise's stock phrases are Whisper hallucinations, and on a GigaAM
+        # segment (a whole group, up to 24 s) a match would drop real speech with it.
+        keep = lambda s: bool(norm(s.text))
+        for_track = lambda audio: transcribe
+    else:
+        from faster_whisper import WhisperModel
+        model = WhisperModel(a.model, device="cpu", compute_type="int8",
+                             cpu_threads=os.cpu_count(), revision=revisions.get(a.model))
+        hotwords, kept_terms = dictionary_hotwords(d, model)
+        max_len = None
 
-        def transcribe(piece, lang=lang):
+        def keep(s):
+            silent = s.no_speech_prob > 0.6 and s.avg_logprob < -0.7   # noise read as words
+            return not silent and not is_noise(s.text) and not is_term_echo(s.text, kept_terms)
+
+        def for_track(audio):
+            # Language once per track: a lone "окей" island would otherwise be detected as English.
+            lang = model.detect_language(audio, vad_filter=True)[0] if a.lang == "auto" else a.lang
             # hotwords, not initial_prompt: without condition_on_previous_text faster-whisper drops
             # the initial prompt after the first 30 s window; hotwords go into every window.
-            return model.transcribe(piece, language=lang, hotwords=hotwords, vad_filter=True,
-                                    beam_size=5, condition_on_previous_text=False)[0]
+            return lambda piece: model.transcribe(piece, language=lang, hotwords=hotwords, vad_filter=True,
+                                                  beam_size=5, condition_on_previous_text=False)[0]
+    print("PROGRESS 0", flush=True)
+    done, segs = 0.0, {"me": [], "them": []}
 
-        for kind, value in transcribe_track(audio, speech_groups(audio), transcribe, keep):
+    for name, audio in tracks.items():
+        groups = speech_groups(audio, max_len=max_len)
+        for kind, value in transcribe_track(audio, groups, for_track(audio), keep):
             if kind == "segment":
                 segs[name].append(value)
             else:
@@ -234,7 +323,8 @@ def main():
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, d / name)
     # "tracks": which audio the transcript was made from; retention deletes only those.
-    atomic("segments.json", json.dumps({**segs, "tracks": sorted(tracks)}, ensure_ascii=False))
+    atomic("segments.json", json.dumps({**segs, "tracks": sorted(tracks), "engine": a.engine},
+                                        ensure_ascii=False))
     atomic("transcript.md", render(merge(segs["me"], segs["them"])))
     print("PROGRESS 1", flush=True)
 

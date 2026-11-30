@@ -1,7 +1,8 @@
 # Meet Recorder
 
 Ubuntu (GNOME) app that records calls — Google Meet, Slack, Zoom, Telegram, Discord —
-transcribes them locally with faster-whisper and summarizes them with Claude.
+transcribes them locally (GigaAM-v3 for Russian, faster-whisper for the rest) and summarizes
+them with Claude.
 
 - Two tracks: `me.ogg` (your mic) and `them.ogg` (call app audio, routed through a
   private PipeWire null sink). The transcript labels lines **Я** / **Собеседники**.
@@ -23,6 +24,11 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
   jargon passed to Whisper as `hotwords` for every 30 s window (not `initial_prompt`, which
   faster-whisper drops after the first window here). Whisper keeps ~223 tokens, roughly
   20–40 Russian terms; the rest is cut with a warning. Applied on every (re)transcription.
+  GigaAM takes no hints: with it the dictionary is not applied (a warning says so).
+- Recognition: Russian goes to GigaAM-v3 (`ai-sage/GigaAM-v3`, e2e_rnnt, pinned commit) —
+  on a real call it gave better text (punctuation, names, anglicisms) and ran ~3x faster on CPU
+  than Whisper large-v3-turbo; uk/en/auto go to Whisper. ☰ → Модель для русского switches
+  Russian back to Whisper (with the dictionary); it applies to new and repeated transcriptions.
 - Audio retention (☰ → Хранить аудио…, default 21 days, 0 = keep): audio of transcribed
   recordings older than that is deleted for good at start and daily, in every project;
   transcript, summary and meta stay. Kept whenever in doubt: no or empty transcript, a track
@@ -34,7 +40,15 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
 
 - PipeWire with `pactl`/`parec`, `ffmpeg` with libopus
 - System Python with GTK 4 + libadwaita (`python3-gi`, `gir1.2-adw-1`)
-- faster-whisper venv at `~/.local/share/faster-whisper/venv`
+- Recognition venv at `~/.local/share/meet-rec/venv` (Python 3.12, `requirements.txt`, ~1.2 GB):
+
+  ```sh
+  V=~/.local/share/meet-rec/venv; uv venv --python 3.12 $V
+  uv pip install --python $V/bin/python -r requirements.txt \
+    --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+  ```
+
+  Models download to `~/.cache/huggingface` on first use (Whisper turbo ~1.6 GB, GigaAM ~0.4 GB).
 - `claude` CLI (summary), GNOME AppIndicator extension (tray)
 
 ## Install
@@ -56,7 +70,7 @@ To start at login, tick **Запускать при входе в систему
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates test_terms test_retention test_recorder
+~/.local/share/meet-rec/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates test_terms test_retention test_recorder
 ```
 
 If the app is killed mid-recording, its PipeWire loopbacks may keep the mic open (GNOME shows

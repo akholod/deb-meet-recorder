@@ -13,6 +13,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
 import autostart
 from calls import CallsWatcher, mic_users, prompt_for
 from projects import Projects, is_meeting_dir, list_meetings
+from transcribe import engine_for
 from templates import Templates, meeting_terms, project_for, title_for
 from terms import merge as merge_terms, parse_terms
 from retention import expired_audio, has_audio, parse_days, unique_meetings
@@ -21,7 +22,7 @@ from tray import Tray
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("MEETREC_DIR", Path.home() / "Meetings"))
-VENV_PY = Path.home() / ".local/share/faster-whisper/venv/bin/python"
+VENV_PY = Path.home() / ".local/share/meet-rec/venv/bin/python"   # requirements.txt
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "meet-rec.json"
 LANGS = ["ru", "uk", "en", "auto"]
 SUMMARY_PROMPT = """Ниже транскрипт созвона. «Я» — владелец записи, «Собеседники» — остальные участники.
@@ -241,6 +242,14 @@ class Window(Adw.ApplicationWindow):
         menu.append("Предлагать запись при начале звонка", "app.detect-calls")
         menu.append("Словарь терминов…", "win.terms")
         menu.append("Хранить аудио…", "win.retention")
+        ru_menu = Gio.Menu()
+        ru_menu.append("GigaAM-v3 — точнее и быстрее", "win.ru-model::gigaam")
+        ru_menu.append("Whisper large-v3-turbo — со словарём", "win.ru-model::whisper")
+        menu.append_submenu("Модель для русского", ru_menu)
+        act = Gio.SimpleAction.new_stateful("ru-model", GLib.VariantType.new("s"),
+                                            GLib.Variant("s", self.ru_model()))
+        act.connect("change-state", self.on_ru_model)
+        self.add_action(act)
         act = Gio.SimpleAction.new("retention", None)
         act.connect("activate", lambda *_: self.edit_retention())
         self.add_action(act)
@@ -901,12 +910,29 @@ class Window(Adw.ApplicationWindow):
                 err = str(e)
             GLib.idle_add(self.job_done, path, err)
 
+    def ru_model(self):
+        return "whisper" if self.cfg.get("ru_model") == "whisper" else "gigaam"
+
+    def on_ru_model(self, act, value):
+        old = self.ru_model()
+        self.cfg["ru_model"] = value.get_string()
+        try:
+            self.save_cfg()
+        except OSError as e:
+            self.cfg["ru_model"] = old
+            return self.toast(f"Настройка не сохранена: {e}")
+        act.set_state(value)
+        self.toast("Новые и повторные транскрипты на русском — " +
+                   ("GigaAM-v3" if value.get_string() == "gigaam" else "Whisper"))
+
     def run_transcribe(self, path):
         lang = Meeting(path).meta.get("lang", "ru")
+        engine = engine_for(lang, self.ru_model())
         GLib.idle_add(self.set_job, path, "загрузка модели…")
         # stderr to a file: a chatty model download must not fill a pipe and hang us.
         with open(path / "transcribe.log", "w") as log:
-            self.proc = subprocess.Popen([str(VENV_PY), str(HERE / "transcribe.py"), str(path), "--lang", lang],
+            self.proc = subprocess.Popen([str(VENV_PY), str(HERE / "transcribe.py"), str(path), "--lang", lang,
+                                          "--engine", engine],
                                          stdout=subprocess.PIPE, stderr=log, text=True,
                                          preexec_fn=die_with_parent)
             for line in self.proc.stdout:
