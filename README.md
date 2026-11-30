@@ -12,6 +12,10 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
 - Projects: each project is a folder you pick (＋ next to the project list); new meetings go
   to the current project's folder. Rename or remove a project in ☰ — files stay on disk.
   The default project is `~/Meetings`.
+- Templates of regular meetings (▾ next to the title): a template keeps the language and the
+  project and applies them when picked (or typed in full); after that the dropdowns decide.
+  A recording from it is titled `<template> DD.MM.YYYY`. Save, update, rename or delete
+  templates in the same list.
 - Files: `<project folder>/<date>_<title>/` — audio, `transcript.md`, `summary.md`, `meta.json`.
 
 ## Requirements
@@ -40,7 +44,7 @@ To start at login, tick **Запускать при входе в систему
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates
 ```
 
 Tell other participants the call is being recorded.

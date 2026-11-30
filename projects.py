@@ -21,7 +21,8 @@ class Projects:
                 path = norm(p["path"])
                 name = p.get("name") if isinstance(p.get("name"), str) and p["name"].strip() else Path(path).name
                 saved.setdefault(path, name)
-        if old_default != self.default and saved.get(old_default) == DEFAULT_NAME:
+        self.moved_from = old_default if old_default != self.default else None
+        if self.moved_from and saved.get(old_default) == DEFAULT_NAME:
             saved[old_default] = Path(old_default).name   # MEETREC_DIR moved: keep names distinct
         self.items = [{"name": saved.pop(self.default, DEFAULT_NAME), "path": self.default}]
         self.items += [{"name": n, "path": p} for p, n in saved.items()]

@@ -13,6 +13,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
 import autostart
 from calls import CallsWatcher, mic_users, prompt_for
 from projects import Projects, is_meeting_dir, list_meetings
+from templates import Templates, project_for, title_for
 from recorder import Recorder, cleanup, die_with_parent
 from tray import Tray
 
@@ -77,6 +78,9 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app, title="Meet Recorder", default_width=1000, default_height=700)
         self.cfg = self.load_cfg()
         self.projects = Projects(ROOT, self.cfg)
+        self.templates = Templates(self.cfg.get("templates"), LANGS)
+        self.templates.forget_default(self.projects.moved_from)
+        self._applied_tpl = None   # name of the template the dropdowns were last set from
         self._filling_projects = False
         default = Path(self.projects.default)
         if not default.exists() and default.parent.is_dir():
@@ -171,6 +175,7 @@ class Window(Adw.ApplicationWindow):
     # ---------- UI ----------
     def build_sidebar(self):
         self.title_entry = Gtk.Entry(placeholder_text="Название встречи")
+        self.title_entry.connect("changed", self.on_title_changed)
         self.lang = Gtk.DropDown.new_from_strings(LANGS)
         self.lang.set_selected(LANGS.index(self.cfg.get("lang", "ru")))
         self.lang.set_tooltip_text("Язык распознавания")
@@ -190,7 +195,12 @@ class Window(Adw.ApplicationWindow):
         top.append(proj_row)
         row = Gtk.Box(spacing=6)
         self.title_entry.set_hexpand(True)
+        self.tpl_pop = Gtk.Popover()
+        self.tpl_pop.connect("show", lambda *_: self.fill_templates())
+        self.tpl_btn = tpl_btn = Gtk.MenuButton(icon_name="view-list-bullet-symbolic", tooltip_text="Шаблоны встреч",
+                                 popover=self.tpl_pop)
         row.append(self.title_entry)
+        row.append(tpl_btn)
         row.append(self.lang)
         top.append(row)
         top.append(self.rec_btn)
@@ -385,6 +395,129 @@ class Window(Adw.ApplicationWindow):
             self.projects_changed()
         dlg.choose(self, None, done)
 
+    # ---------- templates ----------
+    def fill_templates(self):
+        """Popover of the ▾ button: pick, rename or delete a template, or save the typed title."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=6, margin_bottom=6,
+                      margin_start=6, margin_end=6, width_request=340)
+        if self.templates.items:
+            lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            for t in self.templates.items:
+                row = Adw.ActionRow(title=GLib.markup_escape_text(t["name"]), activatable=True,
+                                    subtitle=GLib.markup_escape_text(f"{t['lang']} · {self.template_where(t)}"))
+                row.connect("activated", lambda _r, t=t: self.pick_template(t))
+                for icon, tip, cb in (("document-edit-symbolic", "Переименовать", self.rename_template),
+                                      ("user-trash-symbolic", "Удалить", self.delete_template)):
+                    b = Gtk.Button(icon_name=icon, tooltip_text=tip, valign=Gtk.Align.CENTER,
+                                   css_classes=["flat"])
+                    b.connect("clicked", lambda _b, t=t, cb=cb: cb(t))
+                    row.add_suffix(b)
+                lb.append(row)
+            box.append(lb)
+        else:
+            box.append(Gtk.Label(label="Шаблонов пока нет.\nВведите название встречи и сохраните его.",
+                                 css_classes=["dim-label"], justify=Gtk.Justification.CENTER))
+        text = self.title_entry.get_text().strip()
+        cur = self.templates.find(text)
+        if text and not cur:
+            btn = Gtk.Button(label=f"★ Сохранить «{text}» как шаблон", css_classes=["suggested-action"])
+            btn.connect("clicked", lambda *_: self.save_template(text))
+            box.append(btn)
+        elif cur and (cur["lang"], cur["project"]) != (self.lang_code(), self.current_project_ref()):
+            here = self.projects.get(self.projects.current)["name"]
+            btn = Gtk.Button(label=f"Обновить «{cur['name']}»: {self.lang_code()} · {here}")
+            btn.connect("clicked", lambda *_: self.save_template(cur["name"]))
+            box.append(btn)
+        self.tpl_pop.set_child(box)
+
+    def current_project_ref(self):
+        """How a template refers to the current project: None for the default one."""
+        return None if self.projects.current == self.projects.default else self.projects.current
+
+    def template_where(self, t):
+        p = t["project"] or self.projects.default
+        return self.projects.get(p)["name"] if p in self.projects.paths() else "⚠ проект убран"
+
+    def apply_template(self, t):
+        """Set language and project from the template; from then on the dropdowns decide
+        (a change made after picking is respected)."""
+        self._applied_tpl = t["name"].casefold()
+        if t["lang"] in LANGS:
+            self.lang.set_selected(LANGS.index(t["lang"]))
+        path, warning = project_for(t, self.projects)
+        if warning:
+            self.toast(warning)
+        elif path != self.projects.current:
+            self.projects.current = path
+            self.projects_changed()
+
+    def on_title_changed(self, entry):
+        """Typing a template's full name works like picking it, once per name. An empty field
+        does not reset it: set_text() passes through "" before the new text."""
+        text = entry.get_text().strip()
+        t = self.templates.find(text)
+        if not text:
+            return
+        if not t:
+            self._applied_tpl = None
+        elif t["name"].casefold() != self._applied_tpl:
+            self.apply_template(t)
+
+    def pick_template(self, t):
+        self.tpl_pop.popdown()
+        self._applied_tpl = None   # picking again re-applies, even if the name is already typed
+        self.title_entry.set_text(t["name"])   # "changed" applies it
+        if self._applied_tpl != t["name"].casefold():   # same text: no "changed" signal
+            self.apply_template(t)
+
+    def save_template(self, name):
+        self.templates.add(name, self.lang_code(), self.current_project_ref())
+        self._applied_tpl = name.strip().casefold()
+        self.templates_changed(f"Шаблон «{name.strip()}» сохранён")
+
+    def templates_changed(self, msg=None):
+        if self.tpl_pop.get_visible():   # always: the popover must not show a stale list
+            self.fill_templates()
+        try:
+            self.save_cfg()
+        except OSError as e:
+            return self.toast(f"Шаблоны не сохранены: {e}")
+        if msg:
+            self.toast(msg)
+
+    def rename_template(self, t):
+        self.tpl_pop.popdown()
+        entry = Gtk.Entry(text=t["name"], activates_default=True)
+        dlg = Adw.AlertDialog(heading="Переименовать шаблон", extra_child=entry)
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("ok", "Переименовать")
+        dlg.set_default_response("ok")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+
+        def done(d, res):
+            if d.choose_finish(res) != "ok":
+                return
+            try:
+                self.templates.rename(t["name"], entry.get_text())
+            except ValueError as e:
+                return self.toast(f"Не переименован: {e}")
+            self.templates_changed("Шаблон переименован")
+        dlg.choose(self, None, done)
+
+    def delete_template(self, t):
+        pos = self.templates.items.index(t) if t in self.templates.items else len(self.templates.items)
+        self.templates.remove(t["name"])
+        self.templates_changed()
+        toast = Adw.Toast(title=GLib.markup_escape_text(f"Шаблон «{t['name']}» удалён"),
+                          button_label="Вернуть", timeout=6)
+        toast.connect("button-clicked", lambda *_: self.restore_template(t, pos))
+        self.toasts.add_toast(toast)
+
+    def restore_template(self, t, pos):
+        if not self.templates.find(t["name"]):
+            self.templates.items.insert(min(pos, len(self.templates.items)), dict(t))
+            self.templates_changed("Шаблон возвращён")
+
     # ---------- list ----------
     def reload(self, select=None):
         select = select or (self.current.path if self.current else None)
@@ -436,20 +569,24 @@ class Window(Adw.ApplicationWindow):
             self.progress.pulse()
 
     # ---------- recording ----------
+    def record_error(self, msg):
+        self.toast(msg)
+        if not self.get_visible():   # started from the tray or a notification
+            n = Gio.Notification.new("Запись не началась")
+            n.set_body(msg)
+            self.get_application().send_notification("record-error", n)
+
     def on_record(self, _btn):
         if self.recorder:
             return self.stop_recording()
-        if not Projects.available(self.projects.current):
-            msg = f"Папка проекта недоступна: {self.projects.current}"
-            self.toast(msg)
-            if not self.get_visible():   # started from the tray or a notification
-                n = Gio.Notification.new("Запись не началась")
-                n.set_body(msg)
-                self.get_application().send_notification("record-error", n)
-            return
         now = datetime.now()
         title = self.title_entry.get_text().strip()
-        slug = re.sub(r"[^\w-]+", "-", title).strip("-")[:40]
+        tpl = self.templates.find(title)
+        if tpl:   # language and project were applied when it was picked/typed; the dropdowns win now
+            title = title_for(tpl["name"], now)
+        if not Projects.available(self.projects.current):
+            return self.record_error(f"Папка проекта недоступна: {self.projects.current}")
+        slug = re.sub(r"[^\w-]+", "-", tpl["name"] if tpl else title).strip("-")[:40]
         path = self.project_dir() / (now.strftime("%Y-%m-%d_%H%M%S") + (f"_{slug}" if slug else ""))
         created = False
         try:
@@ -464,17 +601,13 @@ class Window(Adw.ApplicationWindow):
         except Exception as e:  # noqa: BLE001 — show any setup failure to the user
             if created:   # never remove a folder that was already there
                 shutil.rmtree(path, ignore_errors=True)
-            self.toast(f"Не удалось начать запись: {e}")
-            if not self.get_visible():   # started from the tray or a notification
-                n = Gio.Notification.new("Запись не началась")
-                n.set_body(str(e))
-                self.get_application().send_notification("record-error", n)
-            return
+            return self.record_error(f"Не удалось начать запись: {e}")
         self.recorder, self.rec_meeting, self.rec_started = rec, m, time.monotonic()
         self.quit_when_idle = False   # a new recording outweighs an earlier «Выход»
         self.rec_btn.set_sensitive(True)   # Stop must work even if the folder looked unavailable before
         self.rec_btn.set_css_classes(["destructive-action", "pill"])
         self.title_entry.set_sensitive(False)
+        self.tpl_btn.set_sensitive(False)   # a template switch mid-recording would only confuse
         self.reload(select=path)
         self.tick()
         self.tick_id = GLib.timeout_add_seconds(1, self.tick)
@@ -514,7 +647,9 @@ class Window(Adw.ApplicationWindow):
         self.rec_status.set_label("")
         self.update_project_state()
         self.title_entry.set_text("")
+        self._applied_tpl = None   # the next meeting starts fresh
         self.title_entry.set_sensitive(True)
+        self.tpl_btn.set_sensitive(True)
         self.enqueue("transcribe", m)
         self.enqueue("summary", m)
 
@@ -680,6 +815,7 @@ class Window(Adw.ApplicationWindow):
     def save_cfg(self):
         self.cfg["lang"] = self.lang_code()
         self.cfg.update(self.projects.to_dict())
+        self.cfg["templates"] = self.templates.to_list()
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         tmp = CONFIG.with_suffix(".json.tmp")   # a crash mid-write must not wipe the projects
         tmp.write_text(json.dumps(self.cfg, ensure_ascii=False), encoding="utf-8")
