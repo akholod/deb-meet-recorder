@@ -9,7 +9,10 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
   the app (and a recording) running in the tray.
 - Call detection: when a call app (see `MEETREC_APPS`) opens the microphone, a notification
   offers to record; when the call ends during a recording, it offers to stop. Toggle in ☰.
-- Files: `~/Meetings/<date>_<title>/` — audio, `transcript.md`, `summary.md`.
+- Projects: each project is a folder you pick (＋ next to the project list); new meetings go
+  to the current project's folder. Rename or remove a project in ☰ — files stay on disk.
+  The default project is `~/Meetings`.
+- Files: `<project folder>/<date>_<title>/` — audio, `transcript.md`, `summary.md`, `meta.json`.
 
 ## Requirements
 
@@ -29,14 +32,15 @@ To start at login, tick **Запускать при входе в систему
 
 ## Settings (env)
 
-- `MEETREC_DIR` — where meetings are stored (default `~/Meetings`)
+- `MEETREC_DIR` — folder of the default project (default `~/Meetings`)
+- Config: `$XDG_CONFIG_HOME/meet-rec.json` (default `~/.config/meet-rec.json`)
 - `MEETREC_APPS` — comma list matched against the app/process name of audio streams
   (default `chrome,chromium,firefox,slack,zoom,telegram,discord`)
 
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects
 ```
 
 Tell other participants the call is being recorded.

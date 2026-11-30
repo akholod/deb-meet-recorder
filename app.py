@@ -12,13 +12,14 @@ from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
 
 import autostart
 from calls import CallsWatcher, mic_users, prompt_for
+from projects import Projects, is_meeting_dir, list_meetings
 from recorder import Recorder, cleanup, die_with_parent
 from tray import Tray
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("MEETREC_DIR", Path.home() / "Meetings"))
 VENV_PY = Path.home() / ".local/share/faster-whisper/venv/bin/python"
-CONFIG = Path.home() / ".config/meet-rec.json"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "meet-rec.json"
 LANGS = ["ru", "uk", "en", "auto"]
 SUMMARY_PROMPT = """Ниже транскрипт созвона. «Я» — владелец записи, «Собеседники» — остальные участники.
 Транскрипт сделан автоматически и может содержать ошибки распознавания — исправляй их по смыслу.
@@ -75,6 +76,11 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Meet Recorder", default_width=1000, default_height=700)
         self.cfg = self.load_cfg()
+        self.projects = Projects(ROOT, self.cfg)
+        self._filling_projects = False
+        default = Path(self.projects.default)
+        if not default.exists() and default.parent.is_dir():
+            default.mkdir()   # first run; a missing parent = disk not mounted: stays unavailable
         self.recorder = self.rec_meeting = None
         self.rec_started = 0.0
         self.rows, self.job_text, self.pending = {}, {}, {}
@@ -92,10 +98,13 @@ class Window(Adw.ApplicationWindow):
         self.toasts.set_child(self.split)
         self.set_content(self.toasts)
         self.connect("close-request", self.on_close)
+        # A disk mounted or a folder fixed while hidden: re-check projects when the window shows.
+        self.connect("notify::is-active", lambda w, _p: w.is_active() and w.fill_projects())
         conn = app.get_dbus_connection()
         self.tray = Tray(conn, lambda: self.on_record(None), self.show_window, self.quit_request) \
             if conn and Tray.available(conn) else None
         self.setup_call_detection(app)
+        self.fill_projects()
         self.reload()
 
     # ---------- call detection ----------
@@ -171,6 +180,14 @@ class Window(Adw.ApplicationWindow):
 
         top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=12,
                       margin_end=12, margin_top=6, margin_bottom=6)
+        self.proj_drop = Gtk.DropDown(model=Gtk.StringList(), hexpand=True, tooltip_text="Проект")
+        self.proj_drop.connect("notify::selected", self.on_project_selected)
+        add_proj = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Добавить проект (папку)")
+        add_proj.connect("clicked", self.on_add_project)
+        proj_row = Gtk.Box(spacing=6)
+        proj_row.append(self.proj_drop)
+        proj_row.append(add_proj)
+        top.append(proj_row)
         row = Gtk.Box(spacing=6)
         self.title_entry.set_hexpand(True)
         row.append(self.title_entry)
@@ -190,6 +207,14 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("Запускать при входе в систему (в трее)", "app.autostart")
         menu.append("Предлагать запись при начале звонка", "app.detect-calls")
+        proj_menu = Gio.Menu()
+        proj_menu.append("Переименовать проект…", "win.project-rename")
+        proj_menu.append("Убрать проект из списка…", "win.project-remove")
+        menu.append_section(None, proj_menu)
+        for name, cb in (("project-rename", self.on_rename_project), ("project-remove", self.on_remove_project)):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            self.add_action(act)
         header = Adw.HeaderBar()
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
                                        tooltip_text="Настройки"))
@@ -261,12 +286,111 @@ class Window(Adw.ApplicationWindow):
         return Adw.NavigationPage(title="Запись", child=tv)
 
     # ---------- list ----------
+    # ---------- projects ----------
+    def project_dir(self):
+        return Path(self.projects.current)
+
+    def fill_projects(self):
+        self._filling_projects = True
+        model = self.proj_drop.get_model()
+        model.splice(0, model.get_n_items(),
+                     [p["name"] + ("" if Projects.available(p["path"]) else "  ⚠ недоступна")
+                      for p in self.projects.items])
+        self.proj_drop.set_selected(self.projects.paths().index(self.projects.current))
+        self._filling_projects = False
+        self.update_project_state()
+
+    def update_project_state(self):
+        """Recording into a missing folder is not allowed; say why under the button."""
+        if self.recorder:
+            return
+        ok = Projects.available(self.projects.current)
+        self.rec_btn.set_sensitive(ok)
+        self.rec_status.set_label("" if ok else f"⚠ Папка проекта недоступна: {self.projects.current}")
+
+    def projects_changed(self, switched=True):
+        try:
+            self.save_cfg()
+        except OSError as e:
+            self.toast(f"Проекты не сохранены: {e}")
+        self.fill_projects()
+        if switched:
+            self.current = None
+        self.reload()
+
+    def busy_under(self, path):
+        """A recording or a queued/running job lives in path (or below it)."""
+        busy = list(self.pending) + ([self.rec_meeting.path] if self.rec_meeting else [])
+        return any(p.is_relative_to(path) for p in busy)
+
+    def on_project_selected(self, drop, _pspec):
+        i = drop.get_selected()
+        if self._filling_projects or i >= len(self.projects.items):
+            return
+        self.projects.current = self.projects.items[i]["path"]
+        self.projects_changed()
+
+    def on_add_project(self, _btn):
+        dlg = Gtk.FileDialog(title="Папка для записей проекта", modal=True)
+
+        def done(d, res):
+            try:
+                folder = d.select_folder_finish(res)
+            except GLib.Error:
+                return   # cancelled
+            if is_meeting_dir(folder.get_path()):
+                return self.toast("Это папка одной записи — выберите папку, где будут лежать записи")
+            before = self.projects.current
+            self.projects.add(folder.get_path())
+            self.projects_changed(switched=self.projects.current != before)
+        dlg.select_folder(self, None, done)
+
+    def on_rename_project(self, *_):
+        p = self.projects.get(self.projects.current)
+        entry = Gtk.Entry(text=p["name"], activates_default=True)
+        dlg = Adw.AlertDialog(heading="Переименовать проект", body=p["path"], extra_child=entry)
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("ok", "Переименовать")
+        dlg.set_default_response("ok")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+
+        def done(d, res):
+            if d.choose_finish(res) != "ok":
+                return
+            try:
+                self.projects.rename(p["path"], entry.get_text())
+            except ValueError:
+                return self.toast("Имя не может быть пустым")
+            self.projects_changed(switched=False)   # keep the open meeting
+        dlg.choose(self, None, done)
+
+    def on_remove_project(self, *_):
+        p = self.projects.get(self.projects.current)
+        if p["path"] == self.projects.default:
+            return self.toast("Проект по умолчанию нельзя убрать, только переименовать")
+        if self.busy_under(Path(p["path"])):
+            return self.toast("Сейчас нельзя: в этом проекте идёт запись или обработка")
+        dlg = Adw.AlertDialog(heading=f"Убрать «{p['name']}» из списка?",
+                              body=f"Папка и записи останутся на диске:\n{p['path']}")
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("remove", "Убрать")
+        dlg.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def done(d, res):
+            if d.choose_finish(res) != "remove":
+                return
+            if self.busy_under(Path(p["path"])):   # started while the dialog was open
+                return self.toast("Сейчас нельзя: в этом проекте идёт запись или обработка")
+            self.projects.remove(p["path"])
+            self.projects_changed()
+        dlg.choose(self, None, done)
+
+    # ---------- list ----------
     def reload(self, select=None):
         select = select or (self.current.path if self.current else None)
         self.list.remove_all()
         self.rows.clear()
-        ROOT.mkdir(parents=True, exist_ok=True)
-        for d in sorted((p for p in ROOT.iterdir() if p.is_dir()), reverse=True):
+        for d in list_meetings(self.project_dir()):
             m = Meeting(d)
             row = Adw.ActionRow(title=GLib.markup_escape_text(m.title), subtitle=m.subtitle(self.job_text.get(d)))
             row.meeting = m
@@ -315,20 +439,31 @@ class Window(Adw.ApplicationWindow):
     def on_record(self, _btn):
         if self.recorder:
             return self.stop_recording()
+        if not Projects.available(self.projects.current):
+            msg = f"Папка проекта недоступна: {self.projects.current}"
+            self.toast(msg)
+            if not self.get_visible():   # started from the tray or a notification
+                n = Gio.Notification.new("Запись не началась")
+                n.set_body(msg)
+                self.get_application().send_notification("record-error", n)
+            return
         now = datetime.now()
         title = self.title_entry.get_text().strip()
         slug = re.sub(r"[^\w-]+", "-", title).strip("-")[:40]
-        path = ROOT / (now.strftime("%Y-%m-%d_%H%M%S") + (f"_{slug}" if slug else ""))
-        path.mkdir(parents=True)
-        m = Meeting(path)
-        m.meta = {"title": title, "started": now.isoformat(timespec="seconds"), "lang": self.lang_code()}
-        m.save()
-        self.save_cfg()
+        path = self.project_dir() / (now.strftime("%Y-%m-%d_%H%M%S") + (f"_{slug}" if slug else ""))
+        created = False
         try:
+            path.mkdir(parents=True)   # inside try: a read-only folder must not fail silently
+            created = True
+            m = Meeting(path)
+            m.meta = {"title": title, "started": now.isoformat(timespec="seconds"), "lang": self.lang_code()}
+            m.save()
+            self.save_cfg()
             rec = Recorder(path)
             rec.start()   # undoes its own audio setup on failure
         except Exception as e:  # noqa: BLE001 — show any setup failure to the user
-            shutil.rmtree(path, ignore_errors=True)
+            if created:   # never remove a folder that was already there
+                shutil.rmtree(path, ignore_errors=True)
             self.toast(f"Не удалось начать запись: {e}")
             if not self.get_visible():   # started from the tray or a notification
                 n = Gio.Notification.new("Запись не началась")
@@ -337,6 +472,7 @@ class Window(Adw.ApplicationWindow):
             return
         self.recorder, self.rec_meeting, self.rec_started = rec, m, time.monotonic()
         self.quit_when_idle = False   # a new recording outweighs an earlier «Выход»
+        self.rec_btn.set_sensitive(True)   # Stop must work even if the folder looked unavailable before
         self.rec_btn.set_css_classes(["destructive-action", "pill"])
         self.title_entry.set_sensitive(False)
         self.reload(select=path)
@@ -376,6 +512,7 @@ class Window(Adw.ApplicationWindow):
         self.rec_btn.set_label("● Записать")
         self.rec_btn.set_css_classes(["suggested-action", "pill"])
         self.rec_status.set_label("")
+        self.update_project_state()
         self.title_entry.set_text("")
         self.title_entry.set_sensitive(True)
         self.enqueue("transcribe", m)
@@ -472,7 +609,7 @@ class Window(Adw.ApplicationWindow):
 
     def on_delete(self, *_):
         m = self.current
-        if not m or (self.rec_meeting and self.rec_meeting.path == m.path) or m.path in self.job_text:
+        if not m or self.busy_under(m.path):   # also a project nested inside this folder
             return self.toast("Сейчас нельзя: запись или обработка идёт")
         dlg = Adw.AlertDialog(heading="Удалить запись?", body=f"«{m.title}» будет перемещена в корзину.")
         dlg.add_response("cancel", "Отмена")
@@ -482,8 +619,8 @@ class Window(Adw.ApplicationWindow):
         def done(d, res):
             if d.choose_finish(res) != "delete":
                 return
-            if m.path in self.pending:   # a job may have started while the dialog was open
-                return self.toast("Сейчас нельзя: идёт обработка")
+            if self.busy_under(m.path):   # a job may have started while the dialog was open
+                return self.toast("Сейчас нельзя: идёт запись или обработка")
             try:
                 Gio.File.new_for_path(str(m.path)).trash(None)
             except GLib.Error as e:
@@ -494,6 +631,7 @@ class Window(Adw.ApplicationWindow):
 
     def show_window(self):
         self.quit_when_idle = False
+        self.fill_projects()   # a disk may have been mounted while hidden
         self.present()
 
     def quit_request(self):
@@ -534,13 +672,18 @@ class Window(Adw.ApplicationWindow):
 
     def load_cfg(self):
         try:
-            return json.loads(CONFIG.read_text())
-        except (OSError, json.JSONDecodeError):
+            cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+            return cfg if isinstance(cfg, dict) else {}
+        except (OSError, ValueError):
             return {}
 
     def save_cfg(self):
         self.cfg["lang"] = self.lang_code()
-        CONFIG.write_text(json.dumps(self.cfg))
+        self.cfg.update(self.projects.to_dict())
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG.with_suffix(".json.tmp")   # a crash mid-write must not wipe the projects
+        tmp.write_text(json.dumps(self.cfg, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, CONFIG)
 
 
 class App(Adw.Application):
@@ -585,8 +728,7 @@ class App(Adw.Application):
             return
         if hidden and win.tray:   # without a tray, hidden would mean invisible
             return
-        win.quit_when_idle = False   # reopened while finishing jobs in the background
-        win.present()
+        win.show_window()
 
 
 if __name__ == "__main__":
