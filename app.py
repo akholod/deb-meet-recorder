@@ -836,6 +836,7 @@ class Window(Adw.ApplicationWindow):
             self.tray.set_state(False, "● Начать запись")
         m.meta["duration_s"] = round(time.monotonic() - self.rec_started)
         rec.stop()
+        m.meta["mics"] = list(rec.mic_log)   # which mic "Я" came from, and when it switched
         m.save()
         empty = [n for n in ("me", "them") if not (m.path / f"{n}.ogg").exists()
                  or (m.path / f"{n}.ogg").stat().st_size < 1024]

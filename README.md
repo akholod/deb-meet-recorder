@@ -3,8 +3,11 @@
 Ubuntu (GNOME) app that records calls — Google Meet, Slack, Zoom, Telegram, Discord —
 transcribes them locally with faster-whisper and summarizes them with Claude.
 
-- Two tracks: `me.ogg` (default mic) and `them.ogg` (call app audio, routed through a
+- Two tracks: `me.ogg` (your mic) and `them.ogg` (call app audio, routed through a
   private PipeWire null sink). The transcript labels lines **Я** / **Собеседники**.
+  `me.ogg` follows the mic the call app uses (default mic without a call), switches when
+  the call switches and falls back to the default mic when a headset is unplugged; the
+  mics used are stored in `meta.json` → `mics`.
 - Tray icon: start/stop, red dot while recording, open window. Closing the window keeps
   the app (and a recording) running in the tray.
 - Call detection: when a call app (see `MEETREC_APPS`) opens the microphone, a notification
@@ -53,7 +56,10 @@ To start at login, tick **Запускать при входе в систему
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates test_terms test_retention
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates test_terms test_retention test_recorder
 ```
+
+If the app is killed mid-recording, its PipeWire loopbacks may keep the mic open (GNOME shows
+the mic in use) until the app starts again and cleans them up.
 
 Tell other participants the call is being recorded.
