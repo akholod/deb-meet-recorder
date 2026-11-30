@@ -3,6 +3,8 @@ Usage: transcribe.py DIR [--lang ru|uk|en|auto] [--model large-v3-turbo]
 Runs under the faster-whisper venv. Prints 'PROGRESS <0..1>' lines for the UI."""
 import re
 import unicodedata
+
+from terms import is_term_echo
 from difflib import SequenceMatcher
 
 ME, THEM = "Я", "Собеседники"
@@ -69,6 +71,31 @@ def render(lines):
     return "\n\n".join(f"**[{hms(s)}] {who}:** {text}" for s, who, text in lines) + "\n"
 
 
+def dictionary_hotwords(d, model):
+    """(hotwords text or None, kept terms) from meta.json, cut to whole terms within Whisper's
+    hotwords limit. Prints "WARN ..." for the app when terms were dropped or unreadable;
+    a broken dictionary never stops the transcription."""
+    import json
+    from terms import fit, hotwords_text, parse_terms
+    try:
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        raw = meta.get("terms") if isinstance(meta, dict) else None
+        wanted = parse_terms("\n".join(x for x in raw if isinstance(x, str))) if isinstance(raw, list) else []
+        if not wanted:
+            return None, []
+        from faster_whisper.tokenizer import Tokenizer
+        tok = Tokenizer(model.hf_tokenizer, model.model.is_multilingual, task="transcribe", language="en")
+        # Same count as faster-whisper's get_prompt: encode(" " + hotwords), limit max_length // 2 - 1.
+        kept, dropped = fit(wanted, lambda text: len(tok.encode(" " + text)))
+    except Exception as e:  # noqa: BLE001 — optional feature: transcribe without it
+        print(f"WARN Словарь не применён: {type(e).__name__}: {e}", flush=True)
+        return None, []
+    if dropped:
+        print(f"WARN Словарь длиннее лимита Whisper: не вошло {len(dropped)} из {len(wanted)} "
+              f"терминов (первый не вошедший: {dropped[0]})", flush=True)
+    return hotwords_text(kept) or None, kept
+
+
 def main():
     import argparse, json, os, subprocess, sys
     from pathlib import Path
@@ -98,14 +125,17 @@ def main():
     total = sum(x.size for x in tracks.values()) / 16000 or 1
     model = WhisperModel(a.model, device="cpu", compute_type="int8",
                          cpu_threads=os.cpu_count(), revision=revisions.get(a.model))
+    hotwords, kept_terms = dictionary_hotwords(d, model)
     print("PROGRESS 0", flush=True)
     done, segs = 0.0, {"me": [], "them": []}
     for name, audio in tracks.items():
-        it, _ = model.transcribe(audio, language=None if a.lang == "auto" else a.lang,
+        # hotwords, not initial_prompt: without condition_on_previous_text faster-whisper drops
+        # the initial prompt after the first 30 s window; hotwords go into every window.
+        it, _ = model.transcribe(audio, language=None if a.lang == "auto" else a.lang, hotwords=hotwords,
                                  vad_filter=True, beam_size=5, condition_on_previous_text=False)
         for s in it:
             silent = s.no_speech_prob > 0.6 and s.avg_logprob < -0.7   # noise read as words
-            if not silent and not is_noise(s.text):
+            if not silent and not is_noise(s.text) and not is_term_echo(s.text, kept_terms):
                 segs[name].append((s.start, s.end, s.text.strip()))
             print(f"PROGRESS {min(1, (done + s.end) / total):.3f}", flush=True)
         done += audio.size / 16000

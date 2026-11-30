@@ -13,7 +13,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk
 import autostart
 from calls import CallsWatcher, mic_users, prompt_for
 from projects import Projects, is_meeting_dir, list_meetings
-from templates import Templates, project_for, title_for
+from templates import Templates, meeting_terms, project_for, title_for
+from terms import merge as merge_terms, parse_terms
 from recorder import Recorder, cleanup, die_with_parent
 from tray import Tray
 
@@ -36,6 +37,13 @@ SUMMARY_PROMPT = """Ниже транскрипт созвона. «Я» — в�
 Пустые разделы опускай. Ничего не выдумывай."""
 
 
+def atomic_write(path, text):
+    """A crash or a full disk mid-write must not leave a half-written file behind."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def fmt_dur(sec):
     m = int(sec) // 60
     return f"{m // 60} ч {m % 60} мин" if m >= 60 else f"{m} мин"
@@ -54,8 +62,7 @@ class Meeting:
     summary = property(lambda s: s.path / "summary.md")
 
     def save(self):
-        (self.path / "meta.json").write_text(json.dumps(self.meta, ensure_ascii=False, indent=1),
-                                             encoding="utf-8")
+        atomic_write(self.path / "meta.json", json.dumps(self.meta, ensure_ascii=False, indent=1))
 
     def subtitle(self, job=None):
         started = datetime.fromisoformat(self.meta["started"]) if "started" in self.meta else None
@@ -217,6 +224,10 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("Запускать при входе в систему (в трее)", "app.autostart")
         menu.append("Предлагать запись при начале звонка", "app.detect-calls")
+        menu.append("Словарь терминов…", "win.terms")
+        act = Gio.SimpleAction.new("terms", None)
+        act.connect("activate", lambda *_: self.edit_terms(None))
+        self.add_action(act)
         proj_menu = Gio.Menu()
         proj_menu.append("Переименовать проект…", "win.project-rename")
         proj_menu.append("Убрать проект из списка…", "win.project-remove")
@@ -404,9 +415,12 @@ class Window(Adw.ApplicationWindow):
             lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
             for t in self.templates.items:
                 row = Adw.ActionRow(title=GLib.markup_escape_text(t["name"]), activatable=True,
-                                    subtitle=GLib.markup_escape_text(f"{t['lang']} · {self.template_where(t)}"))
+                                    subtitle=GLib.markup_escape_text(
+                                        f"{t['lang']} · {self.template_where(t)}"
+                                        + (f" · терминов: {len(t['terms'])}" if t["terms"] else "")))
                 row.connect("activated", lambda _r, t=t: self.pick_template(t))
-                for icon, tip, cb in (("document-edit-symbolic", "Переименовать", self.rename_template),
+                for icon, tip, cb in (("accessories-dictionary-symbolic", "Словарь шаблона", self.edit_terms),
+                                      ("document-edit-symbolic", "Переименовать", self.rename_template),
                                       ("user-trash-symbolic", "Удалить", self.delete_template)):
                     b = Gtk.Button(icon_name=icon, tooltip_text=tip, valign=Gtk.Align.CENTER,
                                    css_classes=["flat"])
@@ -518,6 +532,73 @@ class Window(Adw.ApplicationWindow):
             self.templates.items.insert(min(pos, len(self.templates.items)), dict(t))
             self.templates_changed("Шаблон возвращён")
 
+    # ---------- dictionary ----------
+    def terms_for(self, meta):
+        return meeting_terms(meta, self.templates, self.cfg.get("terms") or [])
+
+    def write_terms(self, meeting):
+        """Main thread, before each (re)transcription: an edited dictionary applies next time.
+        Never rewrites a meta.json it could not read (that would wipe title, date, language)."""
+        f = meeting.path / "meta.json"
+        if not meeting.path.is_dir():
+            return   # gone: the worker skips it
+        try:
+            meta = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError("не объект JSON")
+        except (OSError, ValueError) as e:
+            return self.toast(f"Словарь не передан, meta.json не читается: {e}")
+        meta["terms"] = self.terms_for(meta)
+        try:
+            atomic_write(f, json.dumps(meta, ensure_ascii=False, indent=1))
+        except OSError as e:
+            self.toast(f"Словарь не передан: {e}")
+
+    def warn(self, text):
+        self.toast(text)
+        if not self.get_visible():
+            n = Gio.Notification.new("Meet Recorder")
+            n.set_body(text)
+            self.get_application().send_notification("warn", n)
+
+    def edit_terms(self, template):
+        """Dialog for the common dictionary (template None) or a template's own one."""
+        self.tpl_pop.popdown()
+        terms = template["terms"] if template else (self.cfg.get("terms") or [])
+        view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=8, bottom_margin=8,
+                            left_margin=8, right_margin=8)
+        view.get_buffer().set_text("\n".join(terms))
+        scroll = Gtk.ScrolledWindow(child=view, min_content_height=220, min_content_width=360,
+                                    css_classes=["card"])
+        heading = f"Словарь шаблона «{template['name']}»" if template else "Общий словарь терминов"
+        body = ("Имена, продукты, жаргон — чтобы Whisper писал их правильно. По одному на строку "
+                "или через запятую. " + ("Добавляется к общему словарю. " if template else
+                                         "Действует на все записи. ") +
+                "Лимит Whisper ~223 токена: это примерно 20–40 русских терминов, лишнее обрежется.")
+        dlg = Adw.AlertDialog(heading=heading, body=body, extra_child=scroll)
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("ok", "Сохранить")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+
+        def done(d, res):
+            if d.choose_finish(res) != "ok":
+                return
+            buf = view.get_buffer()
+            new = parse_terms(buf.get_text(*buf.get_bounds(), False))
+            if template:
+                try:
+                    self.templates.set_terms(template["name"], new)
+                except ValueError as e:
+                    return self.toast(f"Словарь не сохранён: {e}")
+                return self.templates_changed(f"Словарь шаблона: {len(new)} терминов")
+            self.cfg["terms"] = new
+            try:
+                self.save_cfg()
+            except OSError as e:
+                return self.toast(f"Словарь не сохранён: {e}")
+            self.toast(f"Общий словарь: {len(new)} терминов")
+        dlg.choose(self, None, done)
+
     # ---------- list ----------
     def reload(self, select=None):
         select = select or (self.current.path if self.current else None)
@@ -594,6 +675,8 @@ class Window(Adw.ApplicationWindow):
             created = True
             m = Meeting(path)
             m.meta = {"title": title, "started": now.isoformat(timespec="seconds"), "lang": self.lang_code()}
+            if tpl:   # name for live lookup, snapshot for when it is renamed or deleted later
+                m.meta["template"], m.meta["template_terms"] = tpl["name"], list(tpl["terms"])
             m.save()
             self.save_cfg()
             rec = Recorder(path)
@@ -656,6 +739,8 @@ class Window(Adw.ApplicationWindow):
     # ---------- background jobs ----------
     # Main thread only: pending counts queued+running jobs per meeting; job_text is the label.
     def enqueue(self, kind, m):
+        if m and kind == "transcribe":
+            self.write_terms(m)
         if m:
             self.pending[m.path] = self.pending.get(m.path, 0) + 1
             self.job_text.setdefault(m.path, "в очереди")
@@ -708,6 +793,8 @@ class Window(Adw.ApplicationWindow):
                                          stdout=subprocess.PIPE, stderr=log, text=True,
                                          preexec_fn=die_with_parent)
             for line in self.proc.stdout:
+                if line.startswith("WARN "):
+                    GLib.idle_add(self.warn, f"{Meeting(path).title}: {line[5:].strip()}")
                 if line.startswith("PROGRESS "):
                     pct = int(float(line.split()[1]) * 100)
                     GLib.idle_add(self.set_job, path, f"транскрибирую {pct}%")
@@ -808,7 +895,11 @@ class Window(Adw.ApplicationWindow):
     def load_cfg(self):
         try:
             cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
-            return cfg if isinstance(cfg, dict) else {}
+            if not isinstance(cfg, dict):
+                return {}
+            raw = cfg.get("terms")   # hand-edited: a string or junk must not become letters or crash
+            cfg["terms"] = parse_terms("\n".join(x for x in raw if isinstance(x, str))) if isinstance(raw, list) else []
+            return cfg
         except (OSError, ValueError):
             return {}
 
@@ -817,9 +908,7 @@ class Window(Adw.ApplicationWindow):
         self.cfg.update(self.projects.to_dict())
         self.cfg["templates"] = self.templates.to_list()
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CONFIG.with_suffix(".json.tmp")   # a crash mid-write must not wipe the projects
-        tmp.write_text(json.dumps(self.cfg, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, CONFIG)
+        atomic_write(CONFIG, json.dumps(self.cfg, ensure_ascii=False))   # a crash must not wipe projects
 
 
 class App(Adw.Application):

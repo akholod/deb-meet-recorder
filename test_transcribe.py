@@ -1,6 +1,12 @@
+import contextlib
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
-from transcribe import is_noise, merge, render
+from transcribe import dictionary_hotwords, is_noise, merge, render
 
 ME, THEM = "Я", "Собеседники"
 
@@ -66,6 +72,81 @@ class Merge(unittest.TestCase):
 class Render(unittest.TestCase):
     def test_formats_timestamp_and_speaker(self):
         self.assertEqual(render([(3725.9, ME, "Текст")]), "**[01:02:05] Я:** Текст\n")
+
+
+# The real large-v3-turbo tokenizer (pinned revision), so counts match faster-whisper exactly.
+TOKENIZER_JSON = (Path.home() / ".cache/huggingface/hub/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo"
+                  "/snapshots/0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf/tokenizer.json")
+
+
+class DictionaryHotwordsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import tokenizers
+        from faster_whisper.tokenizer import Tokenizer
+        hf = tokenizers.Tokenizer.from_file(str(TOKENIZER_JSON))
+        cls.model = SimpleNamespace(hf_tokenizer=hf, model=SimpleNamespace(is_multilingual=True))
+        cls.tok = Tokenizer(hf, True, task="transcribe", language="ru")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_with(self, meta_text):
+        (self.dir / "meta.json").write_text(meta_text, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = dictionary_hotwords(self.dir, self.model)
+        return result, out.getvalue()
+
+    def test_no_terms_no_hotwords_no_warning(self):
+        self.assertEqual(self.run_with(json.dumps({"title": "x"})), ((None, []), ""))
+
+    def test_short_dictionary_passed_whole(self):
+        result, out = self.run_with(json.dumps({"terms": ["Олег", "Jira", 5]}))
+        self.assertEqual(result, ("Олег, Jira", ["Олег", "Jira"]))
+        self.assertEqual(out, "")
+
+    def test_long_dictionary_fits_whisper_limit_with_warning(self):
+        terms = [f"Термин{i} Продукт{i}" for i in range(200)]
+        (hotwords, kept), out = self.run_with(json.dumps({"terms": terms}, ensure_ascii=False))
+        # faster-whisper keeps hotwords_tokens[: 448 // 2 - 1] of encode(" " + hotwords): nothing is cut there.
+        self.assertLessEqual(len(self.tok.encode(" " + hotwords)), 223)
+        self.assertEqual(kept, terms[:len(kept)])
+        self.assertGreater(len(kept), 0)
+        self.assertTrue(out.startswith("WARN "))
+        self.assertIn(f"не вошло {200 - len(kept)} из 200", out)
+
+    def test_dictionary_of_exactly_223_tokens_is_kept_whole(self):
+        # Counted like faster-whisper: encode(" " + hotwords). "Vitest" costs one token less with the
+        # leading space, so a count without it would wrongly drop the last term here.
+        from terms import hotwords_text
+        count = lambda ts: len(self.tok.encode(" " + hotwords_text(ts)))
+        terms = ["Vitest"]
+        i = 0
+        while count(terms) < 215:
+            terms.append(f"Слово{i}")
+            i += 1
+        for j in range(1000):   # top up to exactly 223 with a short term
+            candidate = terms + [f"q{j}"]
+            if count(candidate) == 223:
+                terms = candidate
+                break
+        else:
+            while count(terms) < 223:
+                terms.append(f"z{len(terms)}")
+        self.assertEqual(count(terms), 223, "test setup: could not build a 223-token dictionary")
+        (hotwords, kept), out = self.run_with(json.dumps({"terms": terms}, ensure_ascii=False))
+        self.assertEqual(kept, terms)
+        self.assertEqual(out, "")
+
+    def test_unreadable_meta_warns_and_continues(self):
+        result, out = self.run_with("{broken")
+        self.assertEqual(result, (None, []))
+        self.assertTrue(out.startswith("WARN Словарь не применён"))
 
 
 if __name__ == "__main__":

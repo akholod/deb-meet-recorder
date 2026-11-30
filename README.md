@@ -16,6 +16,10 @@ transcribes them locally with faster-whisper and summarizes them with Claude.
   project and applies them when picked (or typed in full); after that the dropdowns decide.
   A recording from it is titled `<template> DD.MM.YYYY`. Save, update, rename or delete
   templates in the same list.
+- Dictionary of terms (☰ → Словарь терминов…, and per template in the ▾ list): names and
+  jargon passed to Whisper as `hotwords` for every 30 s window (not `initial_prompt`, which
+  faster-whisper drops after the first window here). Whisper keeps ~223 tokens, roughly
+  20–40 Russian terms; the rest is cut with a warning. Applied on every (re)transcription.
 - Files: `<project folder>/<date>_<title>/` — audio, `transcript.md`, `summary.md`, `meta.json`.
 
 ## Requirements
@@ -44,7 +48,7 @@ To start at login, tick **Запускать при входе в систему
 ## Tests
 
 ```sh
-~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates
+~/.local/share/faster-whisper/venv/bin/python -m unittest test_transcribe test_autostart test_calls test_projects test_templates test_terms
 ```
 
 Tell other participants the call is being recorded.
