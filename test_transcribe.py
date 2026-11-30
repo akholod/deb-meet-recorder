@@ -61,9 +61,41 @@ class Merge(unittest.TestCase):
         out = merge(me=[(0, 2, "Раз."), (3, 4, "Два.")], them=[])
         self.assertEqual(out, [(0, ME, "Раз. Два.")])
 
-    def test_splits_at_five_second_pause(self):
-        out = merge(me=[(0, 2, "Раз."), (7, 8, "Два.")], them=[])
-        self.assertEqual(out, [(0, ME, "Раз."), (7, ME, "Два.")])
+    def test_pause_of_1_5_s_starts_new_paragraph(self):
+        out = merge(me=[(0, 2, "Раз."), (3.5, 4, "Два.")], them=[])
+        self.assertEqual(out, [(0, ME, "Раз."), (3.5, ME, "Два.")])
+
+    def test_pause_just_under_1_5_s_joins(self):
+        out = merge(me=[(0, 2, "Раз."), (3.4, 4, "Два.")], them=[])
+        self.assertEqual(out, [(0, ME, "Раз. Два.")])
+
+    def test_paragraph_of_exactly_60_s_kept_whole(self):
+        out = merge(me=[], them=[(10, 40, "Раз."), (40.5, 70, "Два.")])
+        self.assertEqual(out, [(10, THEM, "Раз. Два.")])
+
+    def test_segment_past_60_s_starts_new_paragraph_with_its_timestamp(self):
+        out = merge(me=[], them=[(10, 40, "Раз."), (40.5, 70.5, "Два."), (71, 75, "Три.")])
+        self.assertEqual(out, [(10, THEM, "Раз."), (40.5, THEM, "Два. Три.")])
+
+    def test_long_segment_that_would_pass_60_s_starts_new_paragraph(self):
+        out = merge(me=[], them=[(0, 10, "Раз."), (10.5, 80, "Два.")])
+        self.assertEqual(out, [(0, THEM, "Раз."), (10.5, THEM, "Два.")])
+
+    def test_next_segment_after_paragraph_over_60_s_splits(self):
+        out = merge(me=[], them=[(0, 75, "Раз."), (75.5, 77, "Два.")])
+        self.assertEqual(out, [(0, THEM, "Раз."), (75.5, THEM, "Два.")])
+
+    def test_pause_counted_from_paragraph_end_not_nested_segment(self):
+        out = merge(me=[], them=[(0, 20, "Раз."), (5, 6, "Два."), (21, 22, "Три.")])
+        self.assertEqual(out, [(0, THEM, "Раз. Два. Три.")])
+
+    def test_pause_of_1_5_s_in_inexact_floats_splits(self):
+        out = merge(me=[(0, 0.8, "Раз."), (2.3, 3, "Два.")], them=[])
+        self.assertEqual(out, [(0, ME, "Раз."), (2.3, ME, "Два.")])
+
+    def test_removed_echo_does_not_break_speakers_paragraph(self):
+        out = merge(me=[(5, 6, "давайте начнем встречу")], them=[(0, 5, "Давайте начнём встречу."), (5.5, 9, "Итак.")])
+        self.assertEqual(out, [(0, THEM, "Давайте начнём встречу. Итак.")])
 
     def test_other_speaker_breaks_paragraph(self):
         out = merge(me=[(0, 2, "Раз."), (3.5, 4, "Три.")], them=[(2.5, 3, "Два.")])

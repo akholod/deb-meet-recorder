@@ -12,7 +12,8 @@ ME, THEM = "Я", "Собеседники"
 ECHO_RATIO = 0.6     # text similarity above which a mic segment is the speakers' echo
 ECHO_SLACK_S = 2.0   # time tolerance when matching an echo to the original
 ECHO_MIN_WORDS = 3   # shorter fragments are only dropped on a near-exact text match
-JOIN_GAP_S = 5.0     # same speaker, pause shorter than this -> one paragraph
+PARA_GAP_S = 1.5     # same speaker: a pause this long or longer starts a new paragraph
+PARA_MAX_S = 60.0    # ...and so does a segment that would make the paragraph span longer than this
 HALLUCINATION = re.compile(
     r"DimaTorzok|Amara\.org|Редактор субтитров|Субтитры (создавал|сделал)")
 # What Whisper "hears" in silence or room noise; dropped only when it is the whole segment.
@@ -48,13 +49,16 @@ def is_echo(seg, them):
 
 def merge(me, them):
     """(start, end, text) lists per track -> [(start, speaker, text)] in time order,
-    echo removed, consecutive lines of one speaker joined into paragraphs."""
+    echo removed, consecutive lines of one speaker joined into paragraphs: a new one starts on a
+    speaker change, a pause of PARA_GAP_S or more, or past PARA_MAX_S. Pauses inside a segment
+    (a GigaAM segment is a whole VAD group of up to 24 s) are not seen here."""
     tagged = [(s, e, ME, t) for s, e, t in me if not is_echo((s, e, t), them)]
     tagged += [(s, e, THEM, t) for s, e, t in them]
     tagged.sort(key=lambda x: x[0])
     out, last_end = [], 0.0
     for s, e, who, text in tagged:
-        if out and out[-1][1] == who and s - last_end < JOIN_GAP_S:
+        if out and out[-1][1] == who and round(s - last_end, 3) < PARA_GAP_S \
+                and round(e - out[-1][0], 3) <= PARA_MAX_S:   # round: 2.3 - 0.8 < 1.5 in floats
             out[-1] = (out[-1][0], who, out[-1][2] + " " + text)
             last_end = max(last_end, e)
         else:
